@@ -1,35 +1,49 @@
-import { neon } from '@neondatabase/serverless';
+import pg from 'pg';
+
+const { Pool } = pg;
+
+let pool;
+function getPool() {
+  if (!pool) {
+    pool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: { rejectUnauthorized: false }
+    });
+  }
+  return pool;
+}
 
 export default async function handler(req, res) {
   if (!process.env.DATABASE_URL) {
-    return res.status(500).json({ ok: false, error: 'DATABASE_URL belum diisi.' });
+    return res.status(500).json({ ok: false, error: 'DATABASE_URL belum diisi di Environment Variables.' });
   }
 
-  const sql = neon(process.env.DATABASE_URL);
-
   try {
-    await sql`
+    const db = getPool();
+
+    await db.query(`
       CREATE TABLE IF NOT EXISTS sia_app_state (
         id TEXT PRIMARY KEY,
         payload JSONB NOT NULL,
         updated_at TIMESTAMPTZ DEFAULT NOW()
       )
-    `;
+    `);
 
-    const colsRes = await sql`
+    const colsRes = await db.query(`
       SELECT column_name
       FROM information_schema.columns
       WHERE table_schema = 'public' AND table_name = 'menu_items'
-    `;
-    const cols = new Set(colsRes.map(r => r.column_name));
+    `);
+    const cols = new Set(colsRes.rows.map(r => r.column_name));
 
     if (req.method === 'GET') {
-      const rows = await sql`SELECT payload FROM sia_app_state WHERE id = 'main' LIMIT 1`;
-      const menuRows = await sql`SELECT * FROM menu_items ORDER BY menu_id ASC`;
+      const stateRes = await db.query(`SELECT payload FROM sia_app_state WHERE id = 'main' LIMIT 1`);
+      const menuRes = await db.query(`SELECT * FROM menu_items ORDER BY menu_id ASC`);
+
       return res.status(200).json({
         ok: true,
-        state: rows[0]?.payload || null,
-        menuItems: menuRows.map(m => ({
+        state: stateRes.rows[0]?.payload || null,
+        menuItems: menuRes.rows.map(m => ({
           id: m.menu_id,
           name: m.name,
           category: m.category,
@@ -44,42 +58,46 @@ export default async function handler(req, res) {
     }
 
     if (req.method === 'POST') {
-      const { menuItems = [], state } = req.body || {};
+      const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+      const { menuItems = [], state } = body;
       const activeIds = [];
 
       for (const item of menuItems) {
         activeIds.push(item.id);
-        await sql`
-          INSERT INTO menu_items (menu_id, name, category, emoji, price, hpp)
-          VALUES (${item.id}, ${item.name}, ${item.category}, ${item.emoji}, ${item.price}, ${item.hpp})
-          ON CONFLICT (menu_id) DO UPDATE SET
-            name = EXCLUDED.name,
-            category = EXCLUDED.category,
-            emoji = EXCLUDED.emoji,
-            price = EXCLUDED.price,
-            hpp = EXCLUDED.hpp
-        `;
+        await db.query(
+          `INSERT INTO menu_items (menu_id, name, category, emoji, price, hpp)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (menu_id) DO UPDATE SET
+             name = EXCLUDED.name,
+             category = EXCLUDED.category,
+             emoji = EXCLUDED.emoji,
+             price = EXCLUDED.price,
+             hpp = EXCLUDED.hpp`,
+          [item.id, item.name, item.category, item.emoji, item.price, item.hpp]
+        );
+
         if (cols.has('stock')) {
-          await sql`UPDATE menu_items SET stock = ${item.stock} WHERE menu_id = ${item.id}`;
+          await db.query(`UPDATE menu_items SET stock = $1 WHERE menu_id = $2`, [item.stock, item.id]);
         }
         if (cols.has('status')) {
-          await sql`UPDATE menu_items SET status = ${item.status} WHERE menu_id = ${item.id}`;
+          await db.query(`UPDATE menu_items SET status = $1 WHERE menu_id = $2`, [item.status, item.id]);
         }
         if (cols.has('description')) {
-          await sql`UPDATE menu_items SET description = ${item.desc || ''} WHERE menu_id = ${item.id}`;
+          await db.query(`UPDATE menu_items SET description = $1 WHERE menu_id = $2`, [item.desc || '', item.id]);
         }
       }
 
       if (activeIds.length > 0) {
-        await sql`DELETE FROM menu_items WHERE NOT (menu_id = ANY(${activeIds}))`;
+        await db.query(`DELETE FROM menu_items WHERE NOT (menu_id = ANY($1::text[]))`, [activeIds]);
       }
 
       if (state) {
-        await sql`
-          INSERT INTO sia_app_state (id, payload, updated_at)
-          VALUES ('main', ${JSON.stringify(state)}::jsonb, NOW())
-          ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
-        `;
+        await db.query(
+          `INSERT INTO sia_app_state (id, payload, updated_at)
+           VALUES ('main', $1::jsonb, NOW())
+           ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+          [JSON.stringify(state)]
+        );
       }
 
       return res.status(200).json({ ok: true, syncedMenus: activeIds.length });
