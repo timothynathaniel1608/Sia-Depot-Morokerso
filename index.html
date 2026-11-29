@@ -262,6 +262,10 @@
 
         <!-- Quick Role Switcher & Actions -->
         <div class="flex items-center gap-2 shrink-0">
+          <button type="button" id="neon-sync-badge" onclick="syncToNeonDatabase(true)" title="Klik untuk menyinkronkan data ke database Neon PostgreSQL" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-bold hover:bg-slate-200 transition cursor-pointer">
+            <span class="w-2 h-2 rounded-full bg-slate-400"></span>
+            <span>Neon SQL: Cek...</span>
+          </button>
           <div class="hidden md:flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-bold">
             <button type="button" id="quick-role-kasir" onclick="switchRole('kasir')" class="px-2.5 py-1 rounded-lg transition cursor-pointer">Kasir</button>
             <button type="button" id="quick-role-manajer" onclick="switchRole('manajer')" class="px-2.5 py-1 rounded-lg transition cursor-pointer">Manajer</button>
@@ -1177,6 +1181,113 @@
       } catch (e) {
         console.warn('Gagal menyimpan state:', e);
       }
+      syncToNeonDatabase(false);
+    }
+
+    function updateNeonSyncBadge(status, labelText) {
+      const badge = document.getElementById('neon-sync-badge');
+      if (!badge) return;
+      if (status === 'syncing') {
+        badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold transition cursor-pointer';
+        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500 animate-ping"></span><span>${escapeHtml(labelText || 'Neon SQL: Menyimpan...')}</span>`;
+      } else if (status === 'synced') {
+        badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold transition cursor-pointer';
+        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500"></span><span>${escapeHtml(labelText || 'Neon SQL: Tersinkron')}</span>`;
+      } else if (status === 'error') {
+        badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-bold transition cursor-pointer';
+        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-rose-500"></span><span>${escapeHtml(labelText || 'Neon SQL: Gagal Sync')}</span>`;
+      } else {
+        badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-bold transition cursor-pointer';
+        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-slate-400"></span><span>${escapeHtml(labelText || 'Mode Lokal')}</span>`;
+      }
+    }
+
+    async function syncToNeonDatabase(manualNotify = false) {
+      updateNeonSyncBadge('syncing', 'Neon SQL: Menyimpan...');
+      const payload = {
+        action: 'SYNC_ALL',
+        menuItems: appState.menuItems,
+        employees: appState.employees,
+        jobPositions: appState.jobPositions,
+        salesInvoices: appState.salesInvoices,
+        cashReceipts: appState.cashReceipts,
+        journalEntries: appState.journalEntries,
+        state: appState
+      };
+
+      const endpoints = ['/api/sync', '/api/laporan'];
+      for (const url of endpoints) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          if (res.status === 404) continue;
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.ok !== false) {
+            updateNeonSyncBadge('synced', 'Neon SQL: Tersinkron');
+            if (manualNotify) {
+              showToast('Sinkronisasi Neon Berhasil', 'Seluruh data menu, transaksi, SDM, dan jurnal sudah tersimpan di Neon PostgreSQL.');
+            }
+            return true;
+          } else {
+            updateNeonSyncBadge('error', 'Neon SQL: Gagal Sync');
+            if (manualNotify) {
+              showToast('Gagal Simpan ke Neon', data.error || `Server merespons status ${res.status}`, 'error');
+            }
+            return false;
+          }
+        } catch (err) {
+          // Lanjut ke endpoint berikutnya atau fallback mode lokal
+        }
+      }
+
+      updateNeonSyncBadge('local', 'Mode Lokal (No API)');
+      if (manualNotify) {
+        showToast('Endpoint API Belum Ditemukan', 'Pastikan file api/sync.js sudah di-push ke GitHub & Vercel.', 'warning');
+      }
+      return false;
+    }
+
+    async function loadFromNeonDatabase() {
+      const endpoints = ['/api/sync', '/api/laporan'];
+      for (const url of endpoints) {
+        try {
+          const res = await fetch(url, { method: 'GET' });
+          if (res.status === 404) continue;
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.ok !== false) {
+            if (data.state && Array.isArray(data.state.menuItems)) {
+              // Jika di browser ada menu baru (mis. M09/M10) yang belum masuk Neon, dorong ke Neon
+              if (appState.menuItems.length > data.state.menuItems.length) {
+                await syncToNeonDatabase(false);
+                return;
+              }
+              appState = data.state;
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+              if (currentRole) renderApp();
+            } else if (Array.isArray(data.menuItems) && data.menuItems.length > 0) {
+              if (appState.menuItems.length > data.menuItems.length) {
+                await syncToNeonDatabase(false);
+                return;
+              }
+              appState.menuItems = data.menuItems;
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+              if (currentRole) renderApp();
+            } else {
+              // Database Neon masih kosong, kirim seed awal dari aplikasi ke Neon
+              await syncToNeonDatabase(false);
+              return;
+            }
+            updateNeonSyncBadge('synced', 'Neon SQL: Tersinkron');
+            return;
+          }
+        } catch (e) {
+          // Abaikan jika offline / preview lokal
+        }
+      }
+      updateNeonSyncBadge('local', 'Mode Lokal');
     }
 
     // Utilitas Format Rupiah & Angka
@@ -4946,10 +5057,12 @@
     window.applyAjpPreset = applyAjpPreset;
     window.handleAddAjpSubmit = handleAddAjpSubmit;
     window.executeClosingEntries = executeClosingEntries;
+    window.syncToNeonDatabase = syncToNeonDatabase;
 
-    // Inisialisasi ikon saat halaman dimuat
+    // Inisialisasi ikon & sinkronisasi Neon saat halaman dimuat
     window.addEventListener('DOMContentLoaded', () => {
       if (window.lucide) lucide.createIcons();
+      loadFromNeonDatabase();
     });
   </script>
 </body>
