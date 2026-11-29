@@ -8,7 +8,6 @@ export default async function handler(req, res) {
   const sql = neon(process.env.DATABASE_URL);
 
   try {
-    // Pastikan tabel snapshot state tersedia untuk menyimpan seluruh siklus SIA
     await sql`
       CREATE TABLE IF NOT EXISTS sia_app_state (
         id TEXT PRIMARY KEY,
@@ -16,6 +15,13 @@ export default async function handler(req, res) {
         updated_at TIMESTAMPTZ DEFAULT NOW()
       )
     `;
+
+    const colsRes = await sql`
+      SELECT column_name
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'menu_items'
+    `;
+    const cols = new Set(colsRes.map(r => r.column_name));
 
     if (req.method === 'GET') {
       const rows = await sql`SELECT payload FROM sia_app_state WHERE id = 'main' LIMIT 1`;
@@ -39,26 +45,31 @@ export default async function handler(req, res) {
 
     if (req.method === 'POST') {
       const { menuItems = [], state } = req.body || {};
-
-      // Sinkronkan setiap item menu (M01..M10+) ke tabel SQL menu_items di Neon
       const activeIds = [];
+
       for (const item of menuItems) {
         activeIds.push(item.id);
         await sql`
-          INSERT INTO menu_items (menu_id, name, category, emoji, price, hpp, stock, status)
-          VALUES (${item.id}, ${item.name}, ${item.category}, ${item.emoji}, ${item.price}, ${item.hpp}, ${item.stock}, ${item.status})
+          INSERT INTO menu_items (menu_id, name, category, emoji, price, hpp)
+          VALUES (${item.id}, ${item.name}, ${item.category}, ${item.emoji}, ${item.price}, ${item.hpp})
           ON CONFLICT (menu_id) DO UPDATE SET
             name = EXCLUDED.name,
             category = EXCLUDED.category,
             emoji = EXCLUDED.emoji,
             price = EXCLUDED.price,
-            hpp = EXCLUDED.hpp,
-            stock = EXCLUDED.stock,
-            status = EXCLUDED.status
+            hpp = EXCLUDED.hpp
         `;
+        if (cols.has('stock')) {
+          await sql`UPDATE menu_items SET stock = ${item.stock} WHERE menu_id = ${item.id}`;
+        }
+        if (cols.has('status')) {
+          await sql`UPDATE menu_items SET status = ${item.status} WHERE menu_id = ${item.id}`;
+        }
+        if (cols.has('description')) {
+          await sql`UPDATE menu_items SET description = ${item.desc || ''} WHERE menu_id = ${item.id}`;
+        }
       }
 
-      // Hapus menu di Neon jika dihapus dari aplikasi
       if (activeIds.length > 0) {
         await sql`DELETE FROM menu_items WHERE NOT (menu_id = ANY(${activeIds}))`;
       }
