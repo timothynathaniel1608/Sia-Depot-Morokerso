@@ -69,55 +69,356 @@ async function upsertDynamicRow(db, tableName, colsSet, pkCandidates, candidateD
   );
 }
 
+// Pastikan seluruh 16 tabel inti SIA tersedia otomatis di Neon PostgreSQL
+async function ensureAllNeonTables(db) {
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS accounting_periods (
+      period_id VARCHAR(20) PRIMARY KEY,
+      period_name VARCHAR(100) NOT NULL,
+      start_date DATE NOT NULL,
+      end_date DATE NOT NULL,
+      is_closed BOOLEAN DEFAULT FALSE,
+      closed_at TIMESTAMPTZ
+    );
+
+    CREATE TABLE IF NOT EXISTS accounts (
+      account_code VARCHAR(10) PRIMARY KEY,
+      account_name VARCHAR(120) NOT NULL,
+      normal_balance VARCHAR(10) NOT NULL,
+      category VARCHAR(50) NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      setting_key VARCHAR(60) PRIMARY KEY,
+      setting_value TEXT NOT NULL,
+      description TEXT,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS menu_items (
+      menu_id VARCHAR(10) PRIMARY KEY,
+      name VARCHAR(120) NOT NULL,
+      category VARCHAR(40) NOT NULL,
+      emoji VARCHAR(16),
+      price NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      hpp NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      stock INTEGER NOT NULL DEFAULT 30,
+      status VARCHAR(20) NOT NULL DEFAULT 'Tersedia',
+      description TEXT,
+      updated_by VARCHAR(100),
+      updated_at VARCHAR(50)
+    );
+
+    CREATE TABLE IF NOT EXISTS menu_audit_logs (
+      log_id SERIAL PRIMARY KEY,
+      logged_at VARCHAR(50),
+      actor VARCHAR(100),
+      action VARCHAR(20),
+      target VARCHAR(150),
+      detail TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS price_history_logs (
+      price_log_id VARCHAR(20) PRIMARY KEY,
+      logged_at VARCHAR(50),
+      menu_id VARCHAR(10),
+      menu_name VARCHAR(120),
+      change_type VARCHAR(20),
+      old_price NUMERIC(15, 2) DEFAULT 0,
+      new_price NUMERIC(15, 2) DEFAULT 0,
+      old_hpp NUMERIC(15, 2) DEFAULT 0,
+      new_hpp NUMERIC(15, 2) DEFAULT 0,
+      actor VARCHAR(100),
+      reason TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS job_positions (
+      position_id VARCHAR(20) PRIMARY KEY,
+      name VARCHAR(80) NOT NULL,
+      division VARCHAR(80) NOT NULL,
+      base_salary NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      allowance NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      description TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS employees (
+      employee_id VARCHAR(20) PRIMARY KEY,
+      name VARCHAR(120) NOT NULL,
+      role VARCHAR(80) NOT NULL,
+      employment_type VARCHAR(30) NOT NULL DEFAULT 'Tetap',
+      status VARCHAR(20) NOT NULL DEFAULT 'Aktif',
+      join_date DATE,
+      contact VARCHAR(120),
+      base_salary NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      allowance NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      deduction NUMERIC(15, 2) NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS attendance_monthly (
+      attendance_id VARCHAR(40) PRIMARY KEY,
+      period_id VARCHAR(20) NOT NULL,
+      employee_id VARCHAR(20) NOT NULL,
+      employee_name VARCHAR(120),
+      working_days INTEGER NOT NULL DEFAULT 26,
+      present_days INTEGER NOT NULL DEFAULT 26,
+      leave_days INTEGER NOT NULL DEFAULT 0,
+      absent_days INTEGER NOT NULL DEFAULT 0,
+      overtime_hours INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS payroll_details (
+      payroll_id VARCHAR(40) PRIMARY KEY,
+      period_id VARCHAR(20) NOT NULL,
+      employee_id VARCHAR(20) NOT NULL,
+      employee_name VARCHAR(120),
+      role VARCHAR(80),
+      base_salary NUMERIC(15, 2) DEFAULT 0,
+      allowance NUMERIC(15, 2) DEFAULT 0,
+      overtime_pay NUMERIC(15, 2) DEFAULT 0,
+      fixed_deduction NUMERIC(15, 2) DEFAULT 0,
+      absence_deduction NUMERIC(15, 2) DEFAULT 0,
+      net_salary NUMERIC(15, 2) DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS customers (
+      customer_name VARCHAR(150) PRIMARY KEY,
+      credit_limit NUMERIC(15, 2) NOT NULL DEFAULT 3500000,
+      receivable_used NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      credit_remaining NUMERIC(15, 2) NOT NULL DEFAULT 3500000,
+      status VARCHAR(30) NOT NULL DEFAULT 'Aman'
+    );
+
+    CREATE TABLE IF NOT EXISTS sales_invoices (
+      invoice_id VARCHAR(30) PRIMARY KEY,
+      invoice_date DATE NOT NULL,
+      customer_name VARCHAR(150) NOT NULL,
+      payment_type VARCHAR(20) NOT NULL,
+      account_name VARCHAR(80) NOT NULL,
+      total_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      paid_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      remaining_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      status VARCHAR(30) NOT NULL,
+      due_date DATE,
+      items_summary TEXT,
+      recorded_by VARCHAR(100)
+    );
+
+    CREATE TABLE IF NOT EXISTS cash_receipts (
+      receipt_id VARCHAR(30) PRIMARY KEY,
+      receipt_date DATE NOT NULL,
+      invoice_id VARCHAR(30) NOT NULL,
+      customer_name VARCHAR(150) NOT NULL,
+      payment_method VARCHAR(50) NOT NULL,
+      account_name VARCHAR(80) NOT NULL,
+      amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      note TEXT,
+      recorded_by VARCHAR(100)
+    );
+
+    CREATE TABLE IF NOT EXISTS journal_entries (
+      entry_id VARCHAR(30) PRIMARY KEY,
+      entry_date DATE NOT NULL,
+      ref_no VARCHAR(50),
+      description TEXT NOT NULL,
+      entry_type VARCHAR(30) NOT NULL DEFAULT 'Umum'
+    );
+
+    CREATE TABLE IF NOT EXISTS journal_lines (
+      line_id SERIAL PRIMARY KEY,
+      entry_id VARCHAR(30) NOT NULL,
+      account_code VARCHAR(10),
+      account_name VARCHAR(120) NOT NULL,
+      debit NUMERIC(15, 2) NOT NULL DEFAULT 0,
+      credit NUMERIC(15, 2) NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS sia_app_state (
+      id TEXT PRIMARY KEY,
+      payload JSONB NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+}
+
+// Rekonstruksi & gabungkan data tabel relasional Neon ke objek state agar edit langsung di SQL ikut tersinkron
+async function buildReconciledStateFromNeon(db, schemaMap) {
+  const stateRes = await db.query(`SELECT payload, updated_at FROM sia_app_state WHERE id = 'main' LIMIT 1`);
+  const baseState = stateRes.rows[0]?.payload || null;
+  const updatedAt = stateRes.rows[0]?.updated_at || null;
+
+  const menuRes = schemaMap.menu_items
+    ? await db.query(`SELECT * FROM menu_items ORDER BY menu_id ASC`)
+    : { rows: [] };
+  const mappedMenus = menuRes.rows.map(m => ({
+    id: m.menu_id || m.id,
+    name: m.name,
+    category: m.category || 'Makanan Utama',
+    emoji: m.emoji || '🍲',
+    price: Number(m.price) || 0,
+    hpp: Number(m.hpp) || 0,
+    stock: Number(m.stock ?? 30),
+    status: m.status || 'Tersedia',
+    desc: m.description || m.desc || '',
+    updatedBy: m.updated_by || 'Neon SQL',
+    updatedAt: m.updated_at || ''
+  }));
+
+  if (!baseState && mappedMenus.length === 0) {
+    return { state: null, updatedAt: null, menuItems: [] };
+  }
+
+  const mergedState = baseState ? { ...baseState } : {};
+
+  // Sinkronkan menu_items jika ada di tabel relasional (termasuk tambahan menu baru lewat SQL Editor)
+  if (mappedMenus.length > 0) {
+    mergedState.menuItems = mappedMenus;
+  }
+
+  // Sinkronkan job_positions jika ada di tabel relasional
+  if (schemaMap.job_positions) {
+    const posRes = await db.query(`SELECT * FROM job_positions ORDER BY position_id ASC`);
+    if (posRes.rows.length > 0) {
+      mergedState.jobPositions = posRes.rows.map(p => ({
+        id: p.position_id || p.id,
+        name: p.name || p.title,
+        division: p.division || 'Operasional Depot',
+        baseSalary: Number(p.base_salary) || 0,
+        allowance: Number(p.allowance) || 0,
+        desc: p.description || ''
+      }));
+    }
+  }
+
+  // Sinkronkan employees + attendance_monthly jika ada di tabel relasional
+  if (schemaMap.employees) {
+    const empRes = await db.query(`SELECT * FROM employees ORDER BY employee_id ASC`);
+    if (empRes.rows.length > 0) {
+      const attMap = {};
+      if (schemaMap.attendance_monthly) {
+        const attRes = await db.query(`SELECT * FROM attendance_monthly WHERE period_id = '2026-11'`);
+        attRes.rows.forEach(a => { attMap[a.employee_id] = a; });
+      }
+      mergedState.employees = empRes.rows.map(e => {
+        const eid = e.employee_id || e.emp_id || e.id;
+        const att = attMap[eid] || {};
+        const leaveDays = Number(att.leave_days ?? 0);
+        const absentDays = Number(att.absent_days ?? 0);
+        return {
+          id: eid,
+          name: e.name,
+          role: e.role || e.position,
+          employmentType: e.employment_type || 'Tetap',
+          status: e.status || 'Aktif',
+          joinDate: e.join_date ? String(e.join_date).slice(0, 10) : '2026-01-01',
+          contact: e.contact || '',
+          baseSalary: Number(e.base_salary) || 0,
+          allowance: Number(e.allowance) || 0,
+          deduction: Number(e.deduction) || 0,
+          presentDays: Math.max(0, 26 - leaveDays - absentDays),
+          leaveDays,
+          absentDays,
+          overtimeHours: Number(att.overtime_hours ?? 0)
+        };
+      });
+    }
+  }
+
+  // Sinkronkan customers (limit piutang)
+  if (schemaMap.customers) {
+    const custRes = await db.query(`SELECT * FROM customers`);
+    if (custRes.rows.length > 0) {
+      const limits = { ...(mergedState.customerCreditLimits || {}) };
+      custRes.rows.forEach(c => {
+        const cname = c.customer_name || c.name;
+        if (cname) limits[cname] = Number(c.credit_limit) || 3500000;
+      });
+      mergedState.customerCreditLimits = limits;
+    }
+  }
+
+  // Sinkronkan sales_invoices
+  if (schemaMap.sales_invoices) {
+    const invRes = await db.query(`SELECT * FROM sales_invoices ORDER BY invoice_id ASC`);
+    if (invRes.rows.length > 0) {
+      mergedState.salesInvoices = invRes.rows.map(inv => ({
+        id: inv.invoice_id || inv.id,
+        date: inv.invoice_date ? String(inv.invoice_date).slice(0, 10) : '2026-11-01',
+        customer: inv.customer_name,
+        type: inv.payment_type,
+        account: inv.account_name,
+        total: Number(inv.total_amount) || 0,
+        paid: Number(inv.paid_amount) || 0,
+        status: inv.status,
+        dueDate: inv.due_date ? String(inv.due_date).slice(0, 10) : '',
+        itemsSummary: inv.items_summary || '',
+        recordedBy: inv.recorded_by || ''
+      }));
+    }
+  }
+
+  // Sinkronkan cash_receipts
+  if (schemaMap.cash_receipts) {
+    const bkmRes = await db.query(`SELECT * FROM cash_receipts ORDER BY receipt_id ASC`);
+    if (bkmRes.rows.length > 0) {
+      mergedState.cashReceipts = bkmRes.rows.map(r => ({
+        id: r.receipt_id || r.bkm_id || r.id,
+        date: r.receipt_date ? String(r.receipt_date).slice(0, 10) : '2026-11-01',
+        invoiceId: r.invoice_id,
+        customer: r.customer_name || r.customer,
+        method: r.payment_method || r.method,
+        account: r.account_name || r.account,
+        amount: Number(r.amount) || 0,
+        note: r.note || '',
+        recordedBy: r.recorded_by || ''
+      }));
+    }
+  }
+
+  // Sinkronkan journal_entries & journal_lines
+  if (schemaMap.journal_entries && schemaMap.journal_lines) {
+    const jeRes = await db.query(`SELECT * FROM journal_entries ORDER BY entry_date ASC, entry_id ASC`);
+    const jlRes = await db.query(`SELECT * FROM journal_lines ORDER BY line_id ASC`);
+    if (jeRes.rows.length > 0) {
+      const linesByEntry = {};
+      jlRes.rows.forEach(l => {
+        const eid = l.entry_id || l.journal_id;
+        if (!linesByEntry[eid]) linesByEntry[eid] = [];
+        const fullAcc = l.account || `${l.account_code || ''} ${l.account_name || ''}`.trim();
+        linesByEntry[eid].push({
+          account: fullAcc,
+          debit: Number(l.debit) || 0,
+          credit: Number(l.credit) || 0
+        });
+      });
+      mergedState.journalEntries = jeRes.rows.map(j => {
+        const eid = j.entry_id || j.journal_id || j.id;
+        return {
+          id: eid,
+          date: j.entry_date ? String(j.entry_date).slice(0, 10) : '2026-11-01',
+          ref: j.ref_no || j.reference || j.ref || '',
+          description: j.description || j.memo || '',
+          type: j.entry_type || j.journal_type || j.type || 'Umum',
+          lines: linesByEntry[eid] || []
+        };
+      });
+    }
+  }
+
+  return { state: mergedState, updatedAt, menuItems: mappedMenus };
+}
+
 export default async function handler(req, res) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+
   if (!process.env.DATABASE_URL) {
     return res.status(500).json({ ok: false, error: 'DATABASE_URL belum diisi di Environment Variables.' });
   }
 
+  const db = getPool();
+
   try {
-    const db = getPool();
-
-    // Pastikan tabel snapshot & tabel inti tersedia
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS sia_app_state (
-        id TEXT PRIMARY KEY,
-        payload JSONB NOT NULL,
-        updated_at TIMESTAMPTZ DEFAULT NOW()
-      )
-    `);
-
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS price_history_logs (
-        price_log_id VARCHAR(20) PRIMARY KEY,
-        logged_at VARCHAR(50),
-        menu_id VARCHAR(10),
-        menu_name VARCHAR(120),
-        change_type VARCHAR(20),
-        old_price NUMERIC(15, 2) DEFAULT 0,
-        new_price NUMERIC(15, 2) DEFAULT 0,
-        old_hpp NUMERIC(15, 2) DEFAULT 0,
-        new_hpp NUMERIC(15, 2) DEFAULT 0,
-        actor VARCHAR(100),
-        reason TEXT
-      )
-    `);
-
-    await db.query(`
-      CREATE TABLE IF NOT EXISTS sales_invoices (
-        invoice_id VARCHAR(30) PRIMARY KEY,
-        invoice_date DATE NOT NULL,
-        customer_name VARCHAR(150) NOT NULL,
-        payment_type VARCHAR(20) NOT NULL,
-        account_name VARCHAR(80) NOT NULL,
-        total_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
-        paid_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
-        remaining_amount NUMERIC(15, 2) NOT NULL DEFAULT 0,
-        status VARCHAR(30) NOT NULL,
-        due_date DATE,
-        items_summary TEXT,
-        recorded_by VARCHAR(100)
-      )
-    `);
+    // Otomatis buat seluruh 16 tabel jika belum ada
+    await ensureAllNeonTables(db);
 
     // Ambil daftar kolom seluruh tabel di schema public
     const colsRes = await db.query(`
@@ -132,26 +433,13 @@ export default async function handler(req, res) {
     });
 
     if (req.method === 'GET') {
-      const stateRes = await db.query(`SELECT payload FROM sia_app_state WHERE id = 'main' LIMIT 1`);
-      const menuRes = schemaMap.menu_items
-        ? await db.query(`SELECT * FROM menu_items ORDER BY menu_id ASC`)
-        : { rows: [] };
-
+      const reconciled = await buildReconciledStateFromNeon(db, schemaMap);
       return res.status(200).json({
         ok: true,
-        state: stateRes.rows[0]?.payload || null,
+        state: reconciled.state,
+        updatedAt: reconciled.updatedAt,
         tablesDetected: Object.keys(schemaMap).sort(),
-        menuItems: menuRes.rows.map(m => ({
-          id: m.menu_id,
-          name: m.name,
-          category: m.category,
-          emoji: m.emoji,
-          price: Number(m.price),
-          hpp: Number(m.hpp),
-          stock: Number(m.stock ?? 30),
-          status: m.status || 'Tersedia',
-          desc: m.description || m.desc || ''
-        }))
+        menuItems: reconciled.menuItems
       });
     }
 
@@ -173,6 +461,7 @@ export default async function handler(req, res) {
       const isClosed = Boolean(state.isClosed);
 
       const syncedCounts = {};
+      await db.query('BEGIN');
 
       // 1. accounting_periods
       if (schemaMap.accounting_periods) {
@@ -227,6 +516,22 @@ export default async function handler(req, res) {
           });
         }
         syncedCounts.app_settings = settingsList.length;
+      }
+
+      // 3b. payroll_policy (jika tabel tersedia di Neon)
+      if (schemaMap.payroll_policy) {
+        await upsertDynamicRow(db, 'payroll_policy', schemaMap.payroll_policy, ['policy_id', 'period_id', 'id'], {
+          policy_id: 'DEFAULT',
+          period_id: '2026-11',
+          id: 'DEFAULT',
+          overtime_rate_per_hour: Number(payrollPolicy.overtimeRatePerHour) || 20000,
+          overtime_rate: Number(payrollPolicy.overtimeRatePerHour) || 20000,
+          leave_deduction_per_day: Number(payrollPolicy.leaveDeductionPerDay) || 50000,
+          leave_deduction: Number(payrollPolicy.leaveDeductionPerDay) || 50000,
+          absent_deduction_per_day: Number(payrollPolicy.absentDeductionPerDay) || 100000,
+          absent_deduction: Number(payrollPolicy.absentDeductionPerDay) || 100000
+        });
+        syncedCounts.payroll_policy = 1;
       }
 
       // 4. menu_items
@@ -328,7 +633,9 @@ export default async function handler(req, res) {
 
       // 8, 9, 10. employees, attendance_monthly & payroll_details
       if (Array.isArray(employees)) {
+        const activeEmpIds = [];
         for (const emp of employees) {
+          activeEmpIds.push(emp.id);
           const leaveDays = Math.max(0, Number(emp.leaveDays) || 0);
           const absentDays = Math.max(0, Number(emp.absentDays) || 0);
           const presentDays = Math.max(0, 26 - leaveDays - absentDays);
@@ -394,6 +701,10 @@ export default async function handler(req, res) {
             });
           }
         }
+        if (schemaMap.employees && activeEmpIds.length > 0) {
+          const empPk = ['employee_id', 'emp_id', 'id'].find(c => schemaMap.employees.has(c));
+          if (empPk) await db.query(`DELETE FROM employees WHERE NOT (${empPk} = ANY($1::text[]))`, [activeEmpIds]);
+        }
         syncedCounts.employees = employees.length;
         syncedCounts.attendance_monthly = employees.length;
         syncedCounts.payroll_details = employees.length;
@@ -427,7 +738,9 @@ export default async function handler(req, res) {
 
       // 12. sales_invoices
       if (schemaMap.sales_invoices && Array.isArray(salesInvoices)) {
+        const activeInvIds = [];
         for (const inv of salesInvoices) {
+          activeInvIds.push(inv.id);
           const total = Number(inv.total) || 0;
           const paid = Number(inv.paid) || 0;
           await upsertDynamicRow(db, 'sales_invoices', schemaMap.sales_invoices, ['invoice_id', 'id'], {
@@ -446,12 +759,18 @@ export default async function handler(req, res) {
             recorded_by: inv.recordedBy || ''
           });
         }
+        const invPk = schemaMap.sales_invoices.has('invoice_id') ? 'invoice_id' : 'id';
+        if (activeInvIds.length > 0) {
+          await db.query(`DELETE FROM sales_invoices WHERE NOT (${invPk} = ANY($1::text[]))`, [activeInvIds]);
+        }
         syncedCounts.sales_invoices = salesInvoices.length;
       }
 
       // 13. cash_receipts (BKM)
       if (schemaMap.cash_receipts && Array.isArray(cashReceipts)) {
+        const activeBkmIds = [];
         for (const r of cashReceipts) {
+          activeBkmIds.push(r.id);
           await upsertDynamicRow(db, 'cash_receipts', schemaMap.cash_receipts, ['receipt_id', 'bkm_id', 'id'], {
             receipt_id: r.id,
             bkm_id: r.id,
@@ -469,6 +788,10 @@ export default async function handler(req, res) {
             note: r.note || '',
             recorded_by: r.recordedBy || ''
           });
+        }
+        const bkmPk = ['receipt_id', 'bkm_id', 'id'].find(c => schemaMap.cash_receipts.has(c));
+        if (bkmPk && activeBkmIds.length > 0) {
+          await db.query(`DELETE FROM cash_receipts WHERE NOT (${bkmPk} = ANY($1::text[]))`, [activeBkmIds]);
         }
         syncedCounts.cash_receipts = cashReceipts.length;
       }
@@ -534,19 +857,27 @@ export default async function handler(req, res) {
       }
 
       // 16. sia_app_state (Snapshot JSONB lengkap)
-      await db.query(
+      const saveStateRes = await db.query(
         `INSERT INTO sia_app_state (id, payload, updated_at)
          VALUES ('main', $1::jsonb, NOW())
-         ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+         ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+         RETURNING updated_at`,
         [JSON.stringify(state)]
       );
       syncedCounts.sia_app_state = 1;
 
-      return res.status(200).json({ ok: true, syncedCounts });
+      await db.query('COMMIT');
+
+      return res.status(200).json({
+        ok: true,
+        updatedAt: saveStateRes.rows[0]?.updated_at || new Date().toISOString(),
+        syncedCounts
+      });
     }
 
     return res.status(405).json({ ok: false, error: 'Method not allowed' });
   } catch (err) {
+    try { await db.query('ROLLBACK'); } catch (_) {}
     return res.status(500).json({ ok: false, error: err.message });
   }
 }
