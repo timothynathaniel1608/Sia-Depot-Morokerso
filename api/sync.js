@@ -58,11 +58,11 @@ function parseFlexibleTimestamp(rawVal) {
   const parsed = Date.parse(str);
   return Number.isNaN(parsed) ? new Date().toISOString() : new Date(parsed).toISOString();
 }
-
-// Konversi nilai otomatis sesuai tipe data kolom di PostgreSQL (mencegah error smallint/timestamp/not-null)
+// Konversi nilai otomatis sesuai tipe data & batas panjang kolom di PostgreSQL (mencegah error smallint/varchar/timestamp)
 function coerceColumnValue(tableName, colName, rawVal, colsSet) {
   if (rawVal === undefined) return undefined;
   const dataType = colsSet?._types?.[tableName]?.[colName] || '';
+  const maxLen = colsSet?._meta?.[tableName]?.[colName]?.maxLength || null;
 
   if (dataType === 'smallint' || dataType === 'integer' || dataType === 'bigint') {
     if (rawVal === null) return null;
@@ -94,6 +94,10 @@ function coerceColumnValue(tableName, colName, rawVal, colsSet) {
   if (dataType === 'date') {
     if (!rawVal) return '2026-11-26';
     return String(rawVal).slice(0, 10);
+  }
+
+  if (typeof rawVal === 'string' && maxLen && rawVal.length > maxLen) {
+    return rawVal.slice(0, maxLen);
   }
 
   return rawVal;
@@ -584,9 +588,9 @@ export default async function handler(req, res) {
     // Otomatis buat seluruh 16 tabel jika belum ada
     await ensureAllNeonTables(db);
 
-    // Ambil daftar kolom, tipe data, dan status NOT NULL seluruh tabel di schema public
+    // Ambil daftar kolom, tipe data, batas panjang, dan status NOT NULL seluruh tabel di schema public
     const colsRes = await db.query(`
-      SELECT table_name, column_name, data_type, is_nullable, column_default
+      SELECT table_name, column_name, data_type, is_nullable, column_default, character_maximum_length
       FROM information_schema.columns
       WHERE table_schema = 'public'
     `);
@@ -606,7 +610,8 @@ export default async function handler(req, res) {
       metaMap[r.table_name][r.column_name] = {
         dataType: r.data_type,
         isNullable: r.is_nullable === 'YES',
-        hasDefault: r.column_default !== null
+        hasDefault: r.column_default !== null,
+        maxLength: r.character_maximum_length ? Number(r.character_maximum_length) : null
       };
     });
 
@@ -639,70 +644,88 @@ export default async function handler(req, res) {
       const isClosed = Boolean(state.isClosed);
 
       const syncedCounts = {};
+      const syncWarnings = [];
       const client = await db.connect();
+
+      const runTableStep = async (stepName, fn) => {
+        const sp = `sp_${stepName.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+        await client.query(`SAVEPOINT ${sp}`);
+        try {
+          await fn();
+          await client.query(`RELEASE SAVEPOINT ${sp}`);
+        } catch (stepErr) {
+          await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+          syncWarnings.push({ table: stepName, message: stepErr.message });
+        }
+      };
 
       try {
         await client.query('BEGIN');
 
         // 1. accounting_periods
         if (schemaMap.accounting_periods) {
-          await upsertDynamicRow(client, 'accounting_periods', schemaMap.accounting_periods, ['period_id', 'id'], {
-            period_id: '2026-11',
-            id: '2026-11',
-            period_name: 'November 2026',
-            name: 'November 2026',
-            start_date: '2026-11-01',
-            end_date: '2026-11-30',
-            is_closed: isClosed,
-            closed_at: isClosed ? new Date().toISOString() : null
+          await runTableStep('accounting_periods', async () => {
+            await upsertDynamicRow(client, 'accounting_periods', schemaMap.accounting_periods, ['period_id', 'id'], {
+              period_id: '2026-11',
+              id: '2026-11',
+              period_name: 'November 2026',
+              name: 'November 2026',
+              start_date: '2026-11-01',
+              end_date: '2026-11-30',
+              is_closed: isClosed,
+              closed_at: isClosed ? new Date().toISOString() : null
+            });
+            syncedCounts.accounting_periods = 1;
           });
-          syncedCounts.accounting_periods = 1;
         }
 
         // 2. accounts (18 COA)
         if (schemaMap.accounts) {
-          for (const coa of DEFAULT_COA) {
-            await upsertDynamicRow(client, 'accounts', schemaMap.accounts, ['account_code', 'code', 'id'], {
-              account_code: coa.code,
-              code: coa.code,
-              id: coa.code,
-              account_name: coa.name,
-              name: coa.name,
-              normal_balance: coa.normal,
-              normal: coa.normal,
-              category: coa.category
-            });
-          }
-          syncedCounts.accounts = DEFAULT_COA.length;
+          await runTableStep('accounts', async () => {
+            for (const coa of DEFAULT_COA) {
+              await upsertDynamicRow(client, 'accounts', schemaMap.accounts, ['account_code', 'code', 'id'], {
+                account_code: coa.code,
+                code: coa.code,
+                id: coa.code,
+                account_name: coa.name,
+                name: coa.name,
+                normal_balance: coa.normal,
+                normal: coa.normal,
+                category: coa.category
+              });
+            }
+            syncedCounts.accounts = DEFAULT_COA.length;
+          });
         }
 
         // 3. app_settings
         if (schemaMap.app_settings) {
-          const settingsList = [
-            { key: 'default_credit_limit', val: String(defaultCreditLimit), desc: 'Limit piutang default pelanggan baru' },
-            { key: 'overtime_rate_per_hour', val: String(payrollPolicy.overtimeRatePerHour), desc: 'Tarif lembur per jam karyawan' },
-            { key: 'leave_deduction_per_day', val: String(payrollPolicy.leaveDeductionPerDay), desc: 'Potongan izin/sakit per hari' },
-            { key: 'absent_deduction_per_day', val: String(payrollPolicy.absentDeductionPerDay), desc: 'Potongan alpa/mangkir per hari' },
-            { key: 'period_is_closed', val: String(isClosed), desc: 'Status tutup buku periode November 2026' }
-          ];
-          for (const st of settingsList) {
-            await upsertDynamicRow(client, 'app_settings', schemaMap.app_settings, ['setting_key', 'key', 'id'], {
-              setting_key: st.key,
-              key: st.key,
-              id: st.key,
-              setting_value: st.val,
-              value: st.val,
-              description: st.desc,
-              updated_at: new Date().toISOString()
-            });
-          }
-          syncedCounts.app_settings = settingsList.length;
+          await runTableStep('app_settings', async () => {
+            const settingsList = [
+              { key: 'default_credit_limit', val: String(defaultCreditLimit), desc: 'Limit piutang default pelanggan baru' },
+              { key: 'overtime_rate_per_hour', val: String(payrollPolicy.overtimeRatePerHour), desc: 'Tarif lembur per jam karyawan' },
+              { key: 'leave_deduction_per_day', val: String(payrollPolicy.leaveDeductionPerDay), desc: 'Potongan izin/sakit per hari' },
+              { key: 'absent_deduction_per_day', val: String(payrollPolicy.absentDeductionPerDay), desc: 'Potongan alpa/mangkir per hari' },
+              { key: 'period_is_closed', val: String(isClosed), desc: 'Status tutup buku periode November 2026' }
+            ];
+            for (const st of settingsList) {
+              await upsertDynamicRow(client, 'app_settings', schemaMap.app_settings, ['setting_key', 'key', 'id'], {
+                setting_key: st.key,
+                key: st.key,
+                id: st.key,
+                setting_value: st.val,
+                value: st.val,
+                description: st.desc,
+                updated_at: new Date().toISOString()
+              });
+            }
+            syncedCounts.app_settings = settingsList.length;
+          });
         }
 
         // 3b. payroll_policy (opsional jika tabel tersedia)
         if (schemaMap.payroll_policy) {
-          await client.query('SAVEPOINT sp_payroll_policy');
-          try {
+          await runTableStep('payroll_policy', async () => {
             await upsertDynamicRow(client, 'payroll_policy', schemaMap.payroll_policy, ['policy_id', 'id', 'period_id'], {
               policy_id: 1,
               id: 1,
@@ -714,48 +737,46 @@ export default async function handler(req, res) {
               absent_deduction_per_day: Number(payrollPolicy.absentDeductionPerDay) || 100000,
               absent_deduction: Number(payrollPolicy.absentDeductionPerDay) || 100000
             });
-            await client.query('RELEASE SAVEPOINT sp_payroll_policy');
             syncedCounts.payroll_policy = 1;
-          } catch (_) {
-            await client.query('ROLLBACK TO SAVEPOINT sp_payroll_policy');
-          }
+          });
         }
 
         // 4. menu_items (Upsert seluruh menu & hapus menu yang sudah dihapus di UI)
         if (schemaMap.menu_items && Array.isArray(menuItems)) {
-          const activeMenuIds = [];
-          for (const m of menuItems) {
-            activeMenuIds.push(String(m.id));
-            await upsertDynamicRow(client, 'menu_items', schemaMap.menu_items, ['menu_id', 'id'], {
-              menu_id: m.id,
-              id: m.id,
-              name: m.name,
-              category: m.category || 'Makanan Utama',
-              emoji: m.emoji || '🍲',
-              price: Number(m.price) || 0,
-              hpp: Number(m.hpp) || 0,
-              stock: Number(m.stock ?? 30),
-              status: m.status || 'Tersedia',
-              description: m.desc || '',
-              updated_by: m.updatedBy || 'Sistem',
-              updated_at: m.updatedAt || new Date().toISOString()
-            });
-          }
-          const menuPk = schemaMap.menu_items.has('menu_id') ? 'menu_id' : 'id';
-          if (activeMenuIds.length > 0) {
-            await client.query(`DELETE FROM menu_items WHERE NOT (${menuPk}::text = ANY($1::text[]))`, [activeMenuIds]);
-          } else {
-            await client.query(`DELETE FROM menu_items`);
-          }
-          syncedCounts.menu_items = activeMenuIds.length;
+          await runTableStep('menu_items', async () => {
+            const activeMenuIds = [];
+            for (const m of menuItems) {
+              activeMenuIds.push(String(m.id));
+              await upsertDynamicRow(client, 'menu_items', schemaMap.menu_items, ['menu_id', 'id'], {
+                menu_id: m.id,
+                id: m.id,
+                name: m.name,
+                category: m.category || 'Makanan Utama',
+                emoji: m.emoji || '🍲',
+                price: Number(m.price) || 0,
+                hpp: Number(m.hpp) || 0,
+                stock: Number(m.stock ?? 30),
+                status: m.status || 'Tersedia',
+                description: m.desc || '',
+                updated_by: m.updatedBy || 'Sistem',
+                updated_at: m.updatedAt || new Date().toISOString()
+              });
+            }
+            const menuPk = schemaMap.menu_items.has('menu_id') ? 'menu_id' : 'id';
+            if (activeMenuIds.length > 0) {
+              await client.query(`DELETE FROM menu_items WHERE NOT (${menuPk}::text = ANY($1::text[]))`, [activeMenuIds]);
+            } else {
+              await client.query(`DELETE FROM menu_items`);
+            }
+            syncedCounts.menu_items = activeMenuIds.length;
+          });
         }
 
         const activeMenuIdSet = new Set((menuItems || []).map(m => String(m.id)));
 
         // 5. menu_audit_logs
         if (schemaMap.menu_audit_logs && Array.isArray(menuAuditLogs)) {
-          await client.query('SAVEPOINT sp_menu_audit_logs');
-          try {
+          await runTableStep('menu_audit_logs', async () => {
             await client.query(`DELETE FROM menu_audit_logs`);
             for (let idx = 0; idx < menuAuditLogs.length; idx++) {
               const log = menuAuditLogs[idx];
@@ -781,17 +802,13 @@ export default async function handler(req, res) {
                 await client.query(`INSERT INTO menu_audit_logs (${cols.join(', ')}) VALUES (${ph})`, vals);
               }
             }
-            await client.query('RELEASE SAVEPOINT sp_menu_audit_logs');
             syncedCounts.menu_audit_logs = menuAuditLogs.length;
-          } catch (_) {
-            await client.query('ROLLBACK TO SAVEPOINT sp_menu_audit_logs');
-          }
+          });
         }
 
         // 6. price_history_logs
         if (schemaMap.price_history_logs && Array.isArray(priceHistoryLogs)) {
-          await client.query('SAVEPOINT sp_price_history_logs');
-          try {
+          await runTableStep('price_history_logs', async () => {
             for (const p of priceHistoryLogs) {
               const dateVal = p.date || new Date().toISOString();
               const validMenuId = p.menuId && activeMenuIdSet.has(String(p.menuId)) ? String(p.menuId) : null;
@@ -815,290 +832,307 @@ export default async function handler(req, res) {
                 reason: p.reason || ''
               });
             }
+            syncedCounts.price_history_logs = priceHistoryLogs.length;
+          });
+        }
+
         // 7. job_positions (wajib di-upsert sebelum employees agar foreign key position_id selalu valid)
         const effectivePositions = Array.isArray(jobPositions) && jobPositions.length > 0
           ? jobPositions
           : [{ id: 'JAB-01', name: 'Manajer', division: 'Manajemen & Akuntansi', baseSalary: 3500000, allowance: 600000, desc: 'Jabatan default' }];
 
         if (schemaMap.job_positions) {
-          for (const pos of effectivePositions) {
-            await upsertDynamicRow(client, 'job_positions', schemaMap.job_positions, ['position_id', 'id'], {
-              position_id: pos.id,
-              id: pos.id,
-              name: pos.name,
-              title: pos.name,
-              division: pos.division,
-              base_salary: Number(pos.baseSalary) || 0,
-              allowance: Number(pos.allowance) || 0,
-              description: pos.desc || ''
-            });
-          }
-          syncedCounts.job_positions = effectivePositions.length;
+          await runTableStep('job_positions', async () => {
+            for (const pos of effectivePositions) {
+              await upsertDynamicRow(client, 'job_positions', schemaMap.job_positions, ['position_id', 'id'], {
+                position_id: pos.id,
+                id: pos.id,
+                name: pos.name,
+                title: pos.name,
+                division: pos.division,
+                base_salary: Number(pos.baseSalary) || 0,
+                allowance: Number(pos.allowance) || 0,
+                description: pos.desc || ''
+              });
+            }
+            syncedCounts.job_positions = effectivePositions.length;
+          });
         }
 
         // 8, 9, 10. employees, attendance_monthly & payroll_details
         if (Array.isArray(employees)) {
-          const activeEmpIds = [];
-          const defaultPosId = effectivePositions[0]?.id || 'JAB-01';
+          await runTableStep('employees_sdm', async () => {
+            const activeEmpIds = [];
+            const defaultPosId = effectivePositions[0]?.id || 'JAB-01';
 
-          for (const emp of employees) {
-            activeEmpIds.push(String(emp.id));
-            const matchedPos = effectivePositions.find(
-              p => (p.name || '').trim().toLowerCase() === (emp.role || '').trim().toLowerCase()
-            );
-            const resolvedPositionId = matchedPos ? matchedPos.id : defaultPosId;
+            for (const emp of employees) {
+              activeEmpIds.push(String(emp.id));
+              const matchedPos = effectivePositions.find(
+                p => (p.name || '').trim().toLowerCase() === (emp.role || '').trim().toLowerCase()
+              );
+              const resolvedPositionId = matchedPos ? matchedPos.id : defaultPosId;
 
-            const leaveDays = Math.max(0, Number(emp.leaveDays) || 0);
-            const absentDays = Math.max(0, Number(emp.absentDays) || 0);
-            const presentDays = Math.max(0, 26 - leaveDays - absentDays);
-            const overtimeHours = Math.max(0, Number(emp.overtimeHours) || 0);
-            const baseSalary = Number(emp.baseSalary) || 0;
-            const allowance = Number(emp.allowance) || 0;
-            const fixedDeduction = Number(emp.deduction) || 0;
-            const overtimePay = overtimeHours * (Number(payrollPolicy.overtimeRatePerHour) || 20000);
-            const absenceDeduction =
-              (leaveDays * (Number(payrollPolicy.leaveDeductionPerDay) || 50000)) +
-              (absentDays * (Number(payrollPolicy.absentDeductionPerDay) || 100000));
-            const netSalary = Math.max(0, baseSalary + allowance + overtimePay - fixedDeduction - absenceDeduction);
+              const leaveDays = Math.max(0, Number(emp.leaveDays) || 0);
+              const absentDays = Math.max(0, Number(emp.absentDays) || 0);
+              const presentDays = Math.max(0, 26 - leaveDays - absentDays);
+              const overtimeHours = Math.max(0, Number(emp.overtimeHours) || 0);
+              const baseSalary = Number(emp.baseSalary) || 0;
+              const allowance = Number(emp.allowance) || 0;
+              const fixedDeduction = Number(emp.deduction) || 0;
+              const overtimePay = overtimeHours * (Number(payrollPolicy.overtimeRatePerHour) || 20000);
+              const absenceDeduction =
+                (leaveDays * (Number(payrollPolicy.leaveDeductionPerDay) || 50000)) +
+                (absentDays * (Number(payrollPolicy.absentDeductionPerDay) || 100000));
+              const netSalary = Math.max(0, baseSalary + allowance + overtimePay - fixedDeduction - absenceDeduction);
 
-            if (schemaMap.employees) {
-              await upsertDynamicRow(client, 'employees', schemaMap.employees, ['employee_id', 'emp_id', 'id'], {
-                employee_id: emp.id,
-                emp_id: emp.id,
-                id: emp.id,
-                position_id: resolvedPositionId,
-                job_position_id: resolvedPositionId,
-                name: emp.name,
-                role: emp.role,
-                position: emp.role,
-                employment_type: emp.employmentType || 'Tetap',
-                status: emp.status || 'Aktif',
-                join_date: emp.joinDate || '2026-01-01',
-                contact: emp.contact || '',
-                base_salary: baseSalary,
-                allowance,
-                deduction: fixedDeduction
-              });
+              if (schemaMap.employees) {
+                await upsertDynamicRow(client, 'employees', schemaMap.employees, ['employee_id', 'emp_id', 'id'], {
+                  employee_id: emp.id,
+                  emp_id: emp.id,
+                  id: emp.id,
+                  position_id: resolvedPositionId,
+                  job_position_id: resolvedPositionId,
+                  name: emp.name,
+                  role: emp.role,
+                  position: emp.role,
+                  employment_type: emp.employmentType || 'Tetap',
+                  status: emp.status || 'Aktif',
+                  join_date: emp.joinDate || '2026-01-01',
+                  contact: emp.contact || '',
+                  base_salary: baseSalary,
+                  allowance,
+                  deduction: fixedDeduction
+                });
+              }
+
+              if (schemaMap.attendance_monthly) {
+                const attId = `2026-11-${emp.id}`;
+                await upsertDynamicRow(client, 'attendance_monthly', schemaMap.attendance_monthly, ['attendance_id', 'id'], {
+                  attendance_id: attId,
+                  id: attId,
+                  period_id: '2026-11',
+                  employee_id: emp.id,
+                  employee_name: emp.name,
+                  working_days: 26,
+                  present_days: presentDays,
+                  leave_days: leaveDays,
+                  absent_days: absentDays,
+                  overtime_hours: overtimeHours
+                });
+              }
+
+              if (schemaMap.payroll_details) {
+                const payId = `PAY-2026-11-${emp.id}`;
+                await upsertDynamicRow(client, 'payroll_details', schemaMap.payroll_details, ['payroll_id', 'id'], {
+                  payroll_id: payId,
+                  id: payId,
+                  period_id: '2026-11',
+                  employee_id: emp.id,
+                  employee_name: emp.name,
+                  role: emp.role,
+                  base_salary: baseSalary,
+                  allowance,
+                  overtime_pay: overtimePay,
+                  fixed_deduction: fixedDeduction,
+                  absence_deduction: absenceDeduction,
+                  net_salary: netSalary
+                });
+              }
             }
 
-            if (schemaMap.attendance_monthly) {
-              const attId = `2026-11-${emp.id}`;
-              await upsertDynamicRow(client, 'attendance_monthly', schemaMap.attendance_monthly, ['attendance_id', 'id'], {
-                attendance_id: attId,
-                id: attId,
-                period_id: '2026-11',
-                employee_id: emp.id,
-                employee_name: emp.name,
-                working_days: 26,
-                present_days: presentDays,
-                leave_days: leaveDays,
-                absent_days: absentDays,
-                overtime_hours: overtimeHours
-              });
+            if (activeEmpIds.length > 0) {
+              if (schemaMap.attendance_monthly && schemaMap.attendance_monthly.has('employee_id')) {
+                await client.query(`DELETE FROM attendance_monthly WHERE NOT (employee_id::text = ANY($1::text[]))`, [activeEmpIds]);
+              }
+              if (schemaMap.payroll_details && schemaMap.payroll_details.has('employee_id')) {
+                await client.query(`DELETE FROM payroll_details WHERE NOT (employee_id::text = ANY($1::text[]))`, [activeEmpIds]);
+              }
+              if (schemaMap.employees) {
+                const empPk = ['employee_id', 'emp_id', 'id'].find(c => schemaMap.employees.has(c));
+                if (empPk) await client.query(`DELETE FROM employees WHERE NOT (${empPk}::text = ANY($1::text[]))`, [activeEmpIds]);
+              }
             }
-
-            if (schemaMap.payroll_details) {
-              const payId = `PAY-2026-11-${emp.id}`;
-              await upsertDynamicRow(client, 'payroll_details', schemaMap.payroll_details, ['payroll_id', 'id'], {
-                payroll_id: payId,
-                id: payId,
-                period_id: '2026-11',
-                employee_id: emp.id,
-                employee_name: emp.name,
-                role: emp.role,
-                base_salary: baseSalary,
-                allowance,
-                overtime_pay: overtimePay,
-                fixed_deduction: fixedDeduction,
-                absence_deduction: absenceDeduction,
-                net_salary: netSalary
-              });
-            }
-          }
-
-          // Hapus data pegawai yang dihapus di UI sesuai urutan child -> parent agar aman dari Foreign Key
-          if (activeEmpIds.length > 0) {
-            if (schemaMap.attendance_monthly && schemaMap.attendance_monthly.has('employee_id')) {
-              await client.query(`DELETE FROM attendance_monthly WHERE NOT (employee_id::text = ANY($1::text[]))`, [activeEmpIds]);
-            }
-            if (schemaMap.payroll_details && schemaMap.payroll_details.has('employee_id')) {
-              await client.query(`DELETE FROM payroll_details WHERE NOT (employee_id::text = ANY($1::text[]))`, [activeEmpIds]);
-            }
-            if (schemaMap.employees) {
-              const empPk = ['employee_id', 'emp_id', 'id'].find(c => schemaMap.employees.has(c));
-              if (empPk) await client.query(`DELETE FROM employees WHERE NOT (${empPk}::text = ANY($1::text[]))`, [activeEmpIds]);
-            }
-          }
-          syncedCounts.employees = employees.length;
-          syncedCounts.attendance_monthly = employees.length;
-          syncedCounts.payroll_details = employees.length;
+            syncedCounts.employees = employees.length;
+            syncedCounts.attendance_monthly = employees.length;
+            syncedCounts.payroll_details = employees.length;
+          });
         }
 
         // Bersihkan job_positions yang sudah dihapus setelah relasi employees diperbarui
         if (schemaMap.job_positions) {
-          const activePosIds = effectivePositions.map(p => String(p.id));
-          const posPk = schemaMap.job_positions.has('position_id') ? 'position_id' : 'id';
-          if (activePosIds.length > 0) {
-            await client.query(`DELETE FROM job_positions WHERE NOT (${posPk}::text = ANY($1::text[]))`, [activePosIds]);
-          }
+          await runTableStep('job_positions_cleanup', async () => {
+            const activePosIds = effectivePositions.map(p => String(p.id));
+            const posPk = schemaMap.job_positions.has('position_id') ? 'position_id' : 'id';
+            if (activePosIds.length > 0) {
+              await client.query(`DELETE FROM job_positions WHERE NOT (${posPk}::text = ANY($1::text[]))`, [activePosIds]);
+            }
+          });
         }
 
         // 11. customers (Limit Piutang & Seluruh Pelanggan Faktur agar aman dari Foreign Key)
         if (schemaMap.customers) {
-          const custNames = new Set(Object.keys(customerCreditLimits));
-          salesInvoices.forEach(inv => {
-            if (inv.customer) custNames.add(inv.customer);
-          });
-          cashReceipts.forEach(r => {
-            if (r.customer) custNames.add(r.customer);
-          });
-          for (const cName of custNames) {
-            const limit = customerCreditLimits[cName] !== undefined ? Number(customerCreditLimits[cName]) : defaultCreditLimit;
-            const used = salesInvoices
-              .filter(inv => inv.type === 'Kredit' && (inv.customer || '').toLowerCase() === cName.toLowerCase())
-              .reduce((s, inv) => s + Math.max(0, (Number(inv.total) || 0) - (Number(inv.paid) || 0)), 0);
-            const remaining = Math.max(0, limit - used);
-
-            await upsertDynamicRow(client, 'customers', schemaMap.customers, ['customer_name', 'name', 'id'], {
-              customer_name: cName,
-              name: cName,
-              id: cName,
-              credit_limit: limit,
-              receivable_used: used,
-              credit_remaining: remaining,
-              status: remaining <= 0 ? 'Limit Tercapai' : 'Aman'
+          await runTableStep('customers', async () => {
+            const custNames = new Set(Object.keys(customerCreditLimits));
+            salesInvoices.forEach(inv => {
+              if (inv.customer) custNames.add(inv.customer);
             });
-          }
-          syncedCounts.customers = custNames.size;
+            cashReceipts.forEach(r => {
+              if (r.customer) custNames.add(r.customer);
+            });
+            for (const cName of custNames) {
+              const limit = customerCreditLimits[cName] !== undefined ? Number(customerCreditLimits[cName]) : defaultCreditLimit;
+              const used = salesInvoices
+                .filter(inv => inv.type === 'Kredit' && (inv.customer || '').toLowerCase() === cName.toLowerCase())
+                .reduce((s, inv) => s + Math.max(0, (Number(inv.total) || 0) - (Number(inv.paid) || 0)), 0);
+              const remaining = Math.max(0, limit - used);
+
+              await upsertDynamicRow(client, 'customers', schemaMap.customers, ['customer_name', 'name', 'id'], {
+                customer_name: cName,
+                name: cName,
+                id: cName,
+                credit_limit: limit,
+                receivable_used: used,
+                credit_remaining: remaining,
+                status: remaining <= 0 ? 'Limit Tercapai' : 'Aman'
+              });
+            }
+            syncedCounts.customers = custNames.size;
+          });
         }
 
         // 12. sales_invoices
         if (schemaMap.sales_invoices && Array.isArray(salesInvoices)) {
-          const activeInvIds = [];
-          for (const inv of salesInvoices) {
-            activeInvIds.push(String(inv.id));
-            const total = Number(inv.total) || 0;
-            const paid = Number(inv.paid) || 0;
-            await upsertDynamicRow(client, 'sales_invoices', schemaMap.sales_invoices, ['invoice_id', 'id'], {
-              invoice_id: inv.id,
-              id: inv.id,
-              invoice_date: inv.date,
-              customer_name: inv.customer,
-              payment_type: inv.type,
-              account_name: inv.account,
-              total_amount: total,
-              paid_amount: paid,
-              remaining_amount: Math.max(0, total - paid),
-              status: inv.status,
-              due_date: inv.dueDate || inv.date,
-              items_summary: inv.itemsSummary || '',
-              recorded_by: inv.recordedBy || ''
-            });
-          }
-          const invPk = schemaMap.sales_invoices.has('invoice_id') ? 'invoice_id' : 'id';
-          if (activeInvIds.length > 0) {
-            await client.query(`DELETE FROM sales_invoices WHERE NOT (${invPk}::text = ANY($1::text[]))`, [activeInvIds]);
-          }
-          syncedCounts.sales_invoices = salesInvoices.length;
+          await runTableStep('sales_invoices', async () => {
+            const activeInvIds = [];
+            for (const inv of salesInvoices) {
+              activeInvIds.push(String(inv.id));
+              const total = Number(inv.total) || 0;
+              const paid = Number(inv.paid) || 0;
+              await upsertDynamicRow(client, 'sales_invoices', schemaMap.sales_invoices, ['invoice_id', 'id'], {
+                invoice_id: inv.id,
+                id: inv.id,
+                invoice_date: inv.date,
+                customer_name: inv.customer,
+                payment_type: inv.type,
+                account_name: inv.account,
+                total_amount: total,
+                paid_amount: paid,
+                remaining_amount: Math.max(0, total - paid),
+                status: inv.status,
+                due_date: inv.dueDate || inv.date,
+                items_summary: inv.itemsSummary || '',
+                recorded_by: inv.recordedBy || ''
+              });
+            }
+            const invPk = schemaMap.sales_invoices.has('invoice_id') ? 'invoice_id' : 'id';
+            if (activeInvIds.length > 0) {
+              await client.query(`DELETE FROM sales_invoices WHERE NOT (${invPk}::text = ANY($1::text[]))`, [activeInvIds]);
+            }
+            syncedCounts.sales_invoices = salesInvoices.length;
+          });
         }
 
         // 13. cash_receipts (BKM)
         if (schemaMap.cash_receipts && Array.isArray(cashReceipts)) {
-          const activeBkmIds = [];
-          for (const r of cashReceipts) {
-            activeBkmIds.push(String(r.id));
-            await upsertDynamicRow(client, 'cash_receipts', schemaMap.cash_receipts, ['receipt_id', 'bkm_id', 'id'], {
-              receipt_id: r.id,
-              bkm_id: r.id,
-              id: r.id,
-              receipt_date: r.date,
-              date: r.date,
-              invoice_id: r.invoiceId,
-              customer_name: r.customer,
-              customer: r.customer,
-              payment_method: r.method,
-              method: r.method,
-              account_name: r.account,
-              account: r.account,
-              amount: Number(r.amount) || 0,
-              note: r.note || '',
-              recorded_by: r.recordedBy || ''
-            });
-          }
-          const bkmPk = ['receipt_id', 'bkm_id', 'id'].find(c => schemaMap.cash_receipts.has(c));
-          if (bkmPk && activeBkmIds.length > 0) {
-            await client.query(`DELETE FROM cash_receipts WHERE NOT (${bkmPk}::text = ANY($1::text[]))`, [activeBkmIds]);
-          }
-          syncedCounts.cash_receipts = cashReceipts.length;
+          await runTableStep('cash_receipts', async () => {
+            const activeBkmIds = [];
+            for (const r of cashReceipts) {
+              activeBkmIds.push(String(r.id));
+              await upsertDynamicRow(client, 'cash_receipts', schemaMap.cash_receipts, ['receipt_id', 'bkm_id', 'id'], {
+                receipt_id: r.id,
+                bkm_id: r.id,
+                id: r.id,
+                receipt_date: r.date,
+                date: r.date,
+                invoice_id: r.invoiceId,
+                customer_name: r.customer,
+                customer: r.customer,
+                payment_method: r.method,
+                method: r.method,
+                account_name: r.account,
+                account: r.account,
+                amount: Number(r.amount) || 0,
+                note: r.note || '',
+                recorded_by: r.recordedBy || ''
+              });
+            }
+            const bkmPk = ['receipt_id', 'bkm_id', 'id'].find(c => schemaMap.cash_receipts.has(c));
+            if (bkmPk && activeBkmIds.length > 0) {
+              await client.query(`DELETE FROM cash_receipts WHERE NOT (${bkmPk}::text = ANY($1::text[]))`, [activeBkmIds]);
+            }
+            syncedCounts.cash_receipts = cashReceipts.length;
+          });
         }
 
         // 14 & 15. journal_entries & journal_lines (JU, AJP, Modal, Prive, Tutup Buku)
         if (schemaMap.journal_entries && Array.isArray(journalEntries)) {
-          const activeJuIds = [];
-          for (const j of journalEntries) {
-            activeJuIds.push(String(j.id));
-            await upsertDynamicRow(client, 'journal_entries', schemaMap.journal_entries, ['entry_id', 'journal_id', 'id'], {
-              entry_id: j.id,
-              journal_id: j.id,
-              id: j.id,
-              entry_date: j.date,
-              journal_date: j.date,
-              date: j.date,
-              ref_no: j.ref || '',
-              reference: j.ref || '',
-              ref: j.ref || '',
-              description: j.description || '',
-              memo: j.description || '',
-              entry_type: j.type || 'Umum',
-              journal_type: j.type || 'Umum',
-              type: j.type || 'Umum'
-            });
+          await runTableStep('journal_entries', async () => {
+            const activeJuIds = [];
+            for (const j of journalEntries) {
+              activeJuIds.push(String(j.id));
+              await upsertDynamicRow(client, 'journal_entries', schemaMap.journal_entries, ['entry_id', 'journal_id', 'id'], {
+                entry_id: j.id,
+                journal_id: j.id,
+                id: j.id,
+                entry_date: j.date,
+                journal_date: j.date,
+                date: j.date,
+                ref_no: j.ref || '',
+                reference: j.ref || '',
+                ref: j.ref || '',
+                description: j.description || '',
+                memo: j.description || '',
+                entry_type: j.type || 'Umum',
+                journal_type: j.type || 'Umum',
+                type: j.type || 'Umum'
+              });
 
-            if (schemaMap.journal_lines) {
-              const jlCols = schemaMap.journal_lines;
-              const fkCol = ['entry_id', 'journal_id'].find(c => jlCols.has(c));
-              if (fkCol) {
-                await client.query(`DELETE FROM journal_lines WHERE ${fkCol}::text = $1`, [String(j.id)]);
-                const linesArr = j.lines || [];
-                for (let lIdx = 0; lIdx < linesArr.length; lIdx++) {
-                  const line = linesArr[lIdx];
-                  const parts = String(line.account || '').split(' ');
-                  const accCode = parts[0] || '';
-                  const accName = parts.slice(1).join(' ') || line.account;
+              if (schemaMap.journal_lines) {
+                const jlCols = schemaMap.journal_lines;
+                const fkCol = ['entry_id', 'journal_id'].find(c => jlCols.has(c));
+                if (fkCol) {
+                  await client.query(`DELETE FROM journal_lines WHERE ${fkCol}::text = $1`, [String(j.id)]);
+                  const linesArr = j.lines || [];
+                  for (let lIdx = 0; lIdx < linesArr.length; lIdx++) {
+                    const line = linesArr[lIdx];
+                    const parts = String(line.account || '').split(' ');
+                    const accCode = parts[0] || '';
+                    const accName = parts.slice(1).join(' ') || line.account;
 
-                  const candidateLine = fillMissingNotNullColumns('journal_lines', {
-                    [fkCol]: j.id,
-                    account_code: accCode,
-                    account_name: accName,
-                    account: line.account,
-                    debit: Number(line.debit) || 0,
-                    credit: Number(line.credit) || 0
-                  }, jlCols, lIdx + 1);
+                    const candidateLine = fillMissingNotNullColumns('journal_lines', {
+                      [fkCol]: j.id,
+                      account_code: accCode,
+                      account_name: accName,
+                      account: line.account,
+                      debit: Number(line.debit) || 0,
+                      credit: Number(line.credit) || 0
+                    }, jlCols, lIdx + 1);
 
-                  const cols = Object.keys(candidateLine).filter(
-                    k => jlCols.has(k) && k !== 'line_id' && candidateLine[k] !== undefined
-                  );
-                  if (cols.length > 0) {
-                    const vals = cols.map(c => coerceColumnValue('journal_lines', c, candidateLine[c], jlCols));
-                    const ph = vals.map((_, i) => `$${i + 1}`).join(', ');
-                    await client.query(`INSERT INTO journal_lines (${cols.join(', ')}) VALUES (${ph})`, vals);
+                    const cols = Object.keys(candidateLine).filter(
+                      k => jlCols.has(k) && k !== 'line_id' && candidateLine[k] !== undefined
+                    );
+                    if (cols.length > 0) {
+                      const vals = cols.map(c => coerceColumnValue('journal_lines', c, candidateLine[c], jlCols));
+                      const ph = vals.map((_, i) => `$${i + 1}`).join(', ');
+                      await client.query(`INSERT INTO journal_lines (${cols.join(', ')}) VALUES (${ph})`, vals);
+                    }
                   }
                 }
               }
             }
-          }
 
-          const jePk = ['entry_id', 'journal_id', 'id'].find(c => schemaMap.journal_entries.has(c));
-          if (jePk && activeJuIds.length > 0) {
-            await client.query(`DELETE FROM journal_entries WHERE NOT (${jePk}::text = ANY($1::text[]))`, [activeJuIds]);
-            if (schemaMap.journal_lines) {
-              const fkCol = ['entry_id', 'journal_id'].find(c => schemaMap.journal_lines.has(c));
-              if (fkCol) {
-                await client.query(`DELETE FROM journal_lines WHERE NOT (${fkCol}::text = ANY($1::text[]))`, [activeJuIds]);
+            const jePk = ['entry_id', 'journal_id', 'id'].find(c => schemaMap.journal_entries.has(c));
+            if (jePk && activeJuIds.length > 0) {
+              await client.query(`DELETE FROM journal_entries WHERE NOT (${jePk}::text = ANY($1::text[]))`, [activeJuIds]);
+              if (schemaMap.journal_lines) {
+                const fkCol = ['entry_id', 'journal_id'].find(c => schemaMap.journal_lines.has(c));
+                if (fkCol) {
+                  await client.query(`DELETE FROM journal_lines WHERE NOT (${fkCol}::text = ANY($1::text[]))`, [activeJuIds]);
+                }
               }
             }
-          }
-          syncedCounts.journal_entries = activeJuIds.length;
+            syncedCounts.journal_entries = activeJuIds.length;
+          });
         }
 
         // 16. sia_app_state (Snapshot JSONB lengkap)
@@ -1116,7 +1150,8 @@ export default async function handler(req, res) {
         return res.status(200).json({
           ok: true,
           updatedAt: saveStateRes.rows[0]?.updated_at || new Date().toISOString(),
-          syncedCounts
+          syncedCounts,
+          warnings: syncWarnings
         });
       } catch (txErr) {
         try { await client.query('ROLLBACK'); } catch (_) {}
