@@ -449,10 +449,11 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
         const att = attMap[eid] || {};
         const leaveDays = Number(att.leave_days ?? 0);
         const absentDays = Number(att.absent_days ?? 0);
+        const matchedPos = (mergedState.jobPositions || []).find(p => p.id === e.position_id);
         return {
           id: eid,
           name: e.name,
-          role: e.role || e.position,
+          role: e.role || e.position || matchedPos?.name || 'Kasir',
           employmentType: e.employment_type || 'Tetap',
           status: e.status || 'Aktif',
           joinDate: e.join_date ? String(e.join_date).slice(0, 10) : '2026-01-01',
@@ -749,6 +750,8 @@ export default async function handler(req, res) {
           syncedCounts.menu_items = activeMenuIds.length;
         }
 
+        const activeMenuIdSet = new Set((menuItems || []).map(m => String(m.id)));
+
         // 5. menu_audit_logs
         if (schemaMap.menu_audit_logs && Array.isArray(menuAuditLogs)) {
           await client.query('SAVEPOINT sp_menu_audit_logs');
@@ -791,6 +794,7 @@ export default async function handler(req, res) {
           try {
             for (const p of priceHistoryLogs) {
               const dateVal = p.date || new Date().toISOString();
+              const validMenuId = p.menuId && activeMenuIdSet.has(String(p.menuId)) ? String(p.menuId) : null;
               await upsertDynamicRow(client, 'price_history_logs', schemaMap.price_history_logs, ['price_log_id', 'log_id', 'id'], {
                 price_log_id: p.id,
                 log_id: p.id,
@@ -799,7 +803,7 @@ export default async function handler(req, res) {
                 log_time: dateVal,
                 changed_at: dateVal,
                 created_at: dateVal,
-                menu_id: p.menuId || '',
+                menu_id: validMenuId,
                 menu_name: p.menuName || '',
                 change_type: p.changeType || 'UPDATE',
                 old_price: Number(p.oldPrice) || 0,
@@ -811,18 +815,13 @@ export default async function handler(req, res) {
                 reason: p.reason || ''
               });
             }
-            await client.query('RELEASE SAVEPOINT sp_price_history_logs');
-            syncedCounts.price_history_logs = priceHistoryLogs.length;
-          } catch (_) {
-            await client.query('ROLLBACK TO SAVEPOINT sp_price_history_logs');
-          }
-        }
+        // 7. job_positions (wajib di-upsert sebelum employees agar foreign key position_id selalu valid)
+        const effectivePositions = Array.isArray(jobPositions) && jobPositions.length > 0
+          ? jobPositions
+          : [{ id: 'JAB-01', name: 'Manajer', division: 'Manajemen & Akuntansi', baseSalary: 3500000, allowance: 600000, desc: 'Jabatan default' }];
 
-        // 7. job_positions
-        if (schemaMap.job_positions && Array.isArray(jobPositions)) {
-          const activePosIds = [];
-          for (const pos of jobPositions) {
-            activePosIds.push(String(pos.id));
+        if (schemaMap.job_positions) {
+          for (const pos of effectivePositions) {
             await upsertDynamicRow(client, 'job_positions', schemaMap.job_positions, ['position_id', 'id'], {
               position_id: pos.id,
               id: pos.id,
@@ -834,18 +833,21 @@ export default async function handler(req, res) {
               description: pos.desc || ''
             });
           }
-          const posPk = schemaMap.job_positions.has('position_id') ? 'position_id' : 'id';
-          if (activePosIds.length > 0) {
-            await client.query(`DELETE FROM job_positions WHERE NOT (${posPk}::text = ANY($1::text[]))`, [activePosIds]);
-          }
-          syncedCounts.job_positions = activePosIds.length;
+          syncedCounts.job_positions = effectivePositions.length;
         }
 
         // 8, 9, 10. employees, attendance_monthly & payroll_details
         if (Array.isArray(employees)) {
           const activeEmpIds = [];
+          const defaultPosId = effectivePositions[0]?.id || 'JAB-01';
+
           for (const emp of employees) {
             activeEmpIds.push(String(emp.id));
+            const matchedPos = effectivePositions.find(
+              p => (p.name || '').trim().toLowerCase() === (emp.role || '').trim().toLowerCase()
+            );
+            const resolvedPositionId = matchedPos ? matchedPos.id : defaultPosId;
+
             const leaveDays = Math.max(0, Number(emp.leaveDays) || 0);
             const absentDays = Math.max(0, Number(emp.absentDays) || 0);
             const presentDays = Math.max(0, 26 - leaveDays - absentDays);
@@ -864,6 +866,8 @@ export default async function handler(req, res) {
                 employee_id: emp.id,
                 emp_id: emp.id,
                 id: emp.id,
+                position_id: resolvedPositionId,
+                job_position_id: resolvedPositionId,
                 name: emp.name,
                 role: emp.role,
                 position: emp.role,
@@ -911,25 +915,47 @@ export default async function handler(req, res) {
               });
             }
           }
-          if (schemaMap.employees && activeEmpIds.length > 0) {
-            const empPk = ['employee_id', 'emp_id', 'id'].find(c => schemaMap.employees.has(c));
-            if (empPk) await client.query(`DELETE FROM employees WHERE NOT (${empPk}::text = ANY($1::text[]))`, [activeEmpIds]);
+
+          // Hapus data pegawai yang dihapus di UI sesuai urutan child -> parent agar aman dari Foreign Key
+          if (activeEmpIds.length > 0) {
+            if (schemaMap.attendance_monthly && schemaMap.attendance_monthly.has('employee_id')) {
+              await client.query(`DELETE FROM attendance_monthly WHERE NOT (employee_id::text = ANY($1::text[]))`, [activeEmpIds]);
+            }
+            if (schemaMap.payroll_details && schemaMap.payroll_details.has('employee_id')) {
+              await client.query(`DELETE FROM payroll_details WHERE NOT (employee_id::text = ANY($1::text[]))`, [activeEmpIds]);
+            }
+            if (schemaMap.employees) {
+              const empPk = ['employee_id', 'emp_id', 'id'].find(c => schemaMap.employees.has(c));
+              if (empPk) await client.query(`DELETE FROM employees WHERE NOT (${empPk}::text = ANY($1::text[]))`, [activeEmpIds]);
+            }
           }
           syncedCounts.employees = employees.length;
           syncedCounts.attendance_monthly = employees.length;
           syncedCounts.payroll_details = employees.length;
         }
 
-        // 11. customers (Limit Piutang & Saldo Terpakai)
+        // Bersihkan job_positions yang sudah dihapus setelah relasi employees diperbarui
+        if (schemaMap.job_positions) {
+          const activePosIds = effectivePositions.map(p => String(p.id));
+          const posPk = schemaMap.job_positions.has('position_id') ? 'position_id' : 'id';
+          if (activePosIds.length > 0) {
+            await client.query(`DELETE FROM job_positions WHERE NOT (${posPk}::text = ANY($1::text[]))`, [activePosIds]);
+          }
+        }
+
+        // 11. customers (Limit Piutang & Seluruh Pelanggan Faktur agar aman dari Foreign Key)
         if (schemaMap.customers) {
           const custNames = new Set(Object.keys(customerCreditLimits));
           salesInvoices.forEach(inv => {
-            if (inv.type === 'Kredit' && inv.customer) custNames.add(inv.customer);
+            if (inv.customer) custNames.add(inv.customer);
+          });
+          cashReceipts.forEach(r => {
+            if (r.customer) custNames.add(r.customer);
           });
           for (const cName of custNames) {
             const limit = customerCreditLimits[cName] !== undefined ? Number(customerCreditLimits[cName]) : defaultCreditLimit;
             const used = salesInvoices
-              .filter(inv => (inv.customer || '').toLowerCase() === cName.toLowerCase())
+              .filter(inv => inv.type === 'Kredit' && (inv.customer || '').toLowerCase() === cName.toLowerCase())
               .reduce((s, inv) => s + Math.max(0, (Number(inv.total) || 0) - (Number(inv.paid) || 0)), 0);
             const remaining = Math.max(0, limit - used);
 
