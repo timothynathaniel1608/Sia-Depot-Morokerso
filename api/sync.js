@@ -7,7 +7,10 @@ function getPool() {
   if (!pool) {
     pool = new Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false }
+      ssl: { rejectUnauthorized: false },
+      max: 5,
+      idleTimeoutMillis: 10000,
+      connectionTimeoutMillis: 10000
     });
   }
   return pool;
@@ -34,7 +37,29 @@ const DEFAULT_COA = [
   { code: '504', name: 'Beban Penyusutan Peralatan', normal: 'Debit', category: 'Beban' }
 ];
 
-// Konversi nilai otomatis sesuai tipe data kolom di PostgreSQL (mencegah error smallint/integer)
+const ID_MONTH_MAP = {
+  jan: '01', feb: '02', mar: '03', apr: '04', mei: '05', jun: '06',
+  jul: '07', agu: '08', sep: '09', okt: '10', nov: '11', des: '12'
+};
+
+function parseFlexibleTimestamp(rawVal) {
+  if (!rawVal) return new Date().toISOString();
+  if (rawVal instanceof Date && !Number.isNaN(rawVal.getTime())) return rawVal.toISOString();
+  const str = String(rawVal).trim();
+  const idMatch = str.match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})(?:,\s*(\d{1,2}):(\d{2}))?/);
+  if (idMatch) {
+    const dd = idMatch[1].padStart(2, '0');
+    const mm = ID_MONTH_MAP[idMatch[2].toLowerCase()] || '11';
+    const yyyy = idMatch[3];
+    const hh = (idMatch[4] || '00').padStart(2, '0');
+    const min = (idMatch[5] || '00').padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}T${hh}:${min}:00+07:00`;
+  }
+  const parsed = Date.parse(str);
+  return Number.isNaN(parsed) ? new Date().toISOString() : new Date(parsed).toISOString();
+}
+
+// Konversi nilai otomatis sesuai tipe data kolom di PostgreSQL (mencegah error smallint/timestamp/not-null)
 function coerceColumnValue(tableName, colName, rawVal, colsSet) {
   if (rawVal === undefined) return undefined;
   const dataType = colsSet?._types?.[tableName]?.[colName] || '';
@@ -62,7 +87,45 @@ function coerceColumnValue(tableName, colName, rawVal, colsSet) {
     return Boolean(rawVal);
   }
 
+  if (dataType.includes('timestamp')) {
+    return parseFlexibleTimestamp(rawVal);
+  }
+
+  if (dataType === 'date') {
+    if (!rawVal) return '2026-11-26';
+    return String(rawVal).slice(0, 10);
+  }
+
   return rawVal;
+}
+
+// Lengkapi otomatis kolom NOT NULL tanpa default di Neon agar INSERT tidak pernah gagal
+function fillMissingNotNullColumns(tableName, rowObj, colsSet, rowIndex = 1) {
+  const result = { ...rowObj };
+  const metaMap = colsSet?._meta?.[tableName] || {};
+  for (const colName of colsSet) {
+    const meta = metaMap[colName];
+    if (!meta || meta.isNullable || meta.hasDefault) continue;
+    if (result[colName] !== undefined && result[colName] !== null) continue;
+
+    const dt = meta.dataType || '';
+    if (dt === 'smallint' || dt === 'integer' || dt === 'bigint') {
+      result[colName] = rowIndex;
+    } else if (dt === 'numeric' || dt === 'decimal' || dt === 'real' || dt === 'double precision') {
+      result[colName] = 0;
+    } else if (dt === 'boolean') {
+      result[colName] = false;
+    } else if (dt.includes('timestamp')) {
+      result[colName] = new Date().toISOString();
+    } else if (dt === 'date') {
+      result[colName] = '2026-11-26';
+    } else if (colName.includes('time') || colName.endsWith('_at')) {
+      result[colName] = new Date().toISOString();
+    } else {
+      result[colName] = '-';
+    }
+  }
+  return result;
 }
 
 // Helper Upsert Dinamis: menyesuaikan kolom & tipe data di Neon tanpa error constraint
@@ -71,14 +134,15 @@ async function upsertDynamicRow(db, tableName, colsSet, pkCandidates, candidateD
   const pkCol = pkCandidates.find(c => colsSet.has(c) && candidateData[c] !== undefined && candidateData[c] !== null);
   if (!pkCol) return;
 
-  const validCols = Object.keys(candidateData).filter(
-    k => colsSet.has(k) && candidateData[k] !== undefined
+  const preparedData = fillMissingNotNullColumns(tableName, candidateData, colsSet, 1);
+  const validCols = Object.keys(preparedData).filter(
+    k => colsSet.has(k) && preparedData[k] !== undefined
   );
   if (validCols.length === 0) return;
 
   const coercedData = {};
   for (const col of validCols) {
-    coercedData[col] = coerceColumnValue(tableName, col, candidateData[col], colsSet);
+    coercedData[col] = coerceColumnValue(tableName, col, preparedData[col], colsSet);
   }
 
   const pkVal = coercedData[pkCol];
@@ -276,7 +340,7 @@ async function ensureAllNeonTables(db) {
   `);
 }
 
-// Rekonstruksi & gabungkan data tabel relasional Neon ke objek state agar edit langsung di SQL ikut tersinkron
+// Rekonstruksi & gabungkan data tabel relasional Neon ke objek state agar edit langsung di SQL ikut tersinkron otomatis
 async function buildReconciledStateFromNeon(db, schemaMap) {
   const stateRes = await db.query(`SELECT payload, updated_at FROM sia_app_state WHERE id = 'main' LIMIT 1`);
   const baseState = stateRes.rows[0]?.payload || null;
@@ -305,9 +369,55 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   const mergedState = baseState ? { ...baseState } : {};
 
-  // Sinkronkan menu_items jika ada di tabel relasional (termasuk tambahan menu baru lewat SQL Editor)
+  // Sinkronkan accounting_periods
+  if (schemaMap.accounting_periods) {
+    const perRes = await db.query(`SELECT * FROM accounting_periods WHERE period_id = '2026-11' LIMIT 1`);
+    if (perRes.rows.length > 0 && perRes.rows[0].is_closed !== undefined) {
+      mergedState.isClosed = Boolean(perRes.rows[0].is_closed);
+    }
+  }
+
+  // Sinkronkan app_settings
+  if (schemaMap.app_settings) {
+    const setRes = await db.query(`SELECT * FROM app_settings`);
+    if (setRes.rows.length > 0) {
+      const pol = { ...(mergedState.payrollPolicy || { overtimeRatePerHour: 20000, leaveDeductionPerDay: 50000, absentDeductionPerDay: 100000 }) };
+      setRes.rows.forEach(s => {
+        const k = s.setting_key || s.key;
+        const v = s.setting_value ?? s.value;
+        if (k === 'default_credit_limit' && v !== undefined) mergedState.defaultCreditLimit = Number(v) || 3500000;
+        if (k === 'overtime_rate_per_hour' && v !== undefined) pol.overtimeRatePerHour = Number(v) || 20000;
+        if (k === 'leave_deduction_per_day' && v !== undefined) pol.leaveDeductionPerDay = Number(v) || 50000;
+        if (k === 'absent_deduction_per_day' && v !== undefined) pol.absentDeductionPerDay = Number(v) || 100000;
+        if (k === 'period_is_closed' && v !== undefined) mergedState.isClosed = String(v).toLowerCase() === 'true';
+      });
+      mergedState.payrollPolicy = pol;
+    }
+  }
+
+  // Sinkronkan menu_items jika ada di tabel relasional (termasuk tambahan/edit/hapus menu lewat SQL Editor)
   if (mappedMenus.length > 0) {
     mergedState.menuItems = mappedMenus;
+  }
+
+  // Sinkronkan price_history_logs
+  if (schemaMap.price_history_logs) {
+    const prcRes = await db.query(`SELECT * FROM price_history_logs ORDER BY price_log_id DESC`);
+    if (prcRes.rows.length > 0) {
+      mergedState.priceHistoryLogs = prcRes.rows.map(p => ({
+        id: p.price_log_id || p.log_id || p.id,
+        date: p.logged_at || p.log_time || p.changed_at || '',
+        menuId: p.menu_id || '',
+        menuName: p.menu_name || '',
+        changeType: p.change_type || 'UPDATE',
+        oldPrice: Number(p.old_price) || 0,
+        newPrice: Number(p.new_price) || 0,
+        oldHpp: Number(p.old_hpp) || 0,
+        newHpp: Number(p.new_hpp) || 0,
+        actor: p.actor || p.changed_by || 'Neon SQL',
+        reason: p.reason || ''
+      }));
+    }
   }
 
   // Sinkronkan job_positions jika ada di tabel relasional
@@ -440,11 +550,28 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
     }
   }
 
+  // Jaga agar snapshot JSONB sia_app_state tetap konsisten jika ada edit langsung lewat SQL Editor
+  if (baseState && JSON.stringify(baseState) !== JSON.stringify(mergedState)) {
+    try {
+      await db.query(
+        `UPDATE sia_app_state SET payload = $1::jsonb, updated_at = NOW() WHERE id = 'main'`,
+        [JSON.stringify(mergedState)]
+      );
+    } catch (_) {}
+  }
+
   return { state: mergedState, updatedAt, menuItems: mappedMenus };
 }
 
 export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
 
   if (!process.env.DATABASE_URL) {
     return res.status(500).json({ ok: false, error: 'DATABASE_URL belum diisi di Environment Variables.' });
@@ -456,22 +583,30 @@ export default async function handler(req, res) {
     // Otomatis buat seluruh 16 tabel jika belum ada
     await ensureAllNeonTables(db);
 
-    // Ambil daftar kolom dan tipe data seluruh tabel di schema public
+    // Ambil daftar kolom, tipe data, dan status NOT NULL seluruh tabel di schema public
     const colsRes = await db.query(`
-      SELECT table_name, column_name, data_type
+      SELECT table_name, column_name, data_type, is_nullable, column_default
       FROM information_schema.columns
       WHERE table_schema = 'public'
     `);
     const schemaMap = {};
     const typesMap = {};
+    const metaMap = {};
     colsRes.rows.forEach(r => {
       if (!schemaMap[r.table_name]) {
         schemaMap[r.table_name] = new Set();
         schemaMap[r.table_name]._types = typesMap;
+        schemaMap[r.table_name]._meta = metaMap;
       }
       schemaMap[r.table_name].add(r.column_name);
       if (!typesMap[r.table_name]) typesMap[r.table_name] = {};
       typesMap[r.table_name][r.column_name] = r.data_type;
+      if (!metaMap[r.table_name]) metaMap[r.table_name] = {};
+      metaMap[r.table_name][r.column_name] = {
+        dataType: r.data_type,
+        isNullable: r.is_nullable === 'YES',
+        hasDefault: r.column_default !== null
+      };
     });
 
     if (req.method === 'GET') {
@@ -560,7 +695,7 @@ export default async function handler(req, res) {
         syncedCounts.app_settings = settingsList.length;
       }
 
-      // 3b. payroll_policy (menggunakan SAVEPOINT & konversi tipe data smallint/integer otomatis)
+      // 3b. payroll_policy (opsional jika tabel tersedia)
       if (schemaMap.payroll_policy) {
         await db.query('SAVEPOINT sp_payroll_policy');
         try {
@@ -582,7 +717,7 @@ export default async function handler(req, res) {
         }
       }
 
-      // 4. menu_items
+      // 4. menu_items (Upsert seluruh menu & hapus menu yang sudah dihapus di UI)
       if (schemaMap.menu_items && Array.isArray(menuItems)) {
         const activeMenuIds = [];
         for (const m of menuItems) {
@@ -591,69 +726,93 @@ export default async function handler(req, res) {
             menu_id: m.id,
             id: m.id,
             name: m.name,
-            category: m.category,
-            emoji: m.emoji,
+            category: m.category || 'Makanan Utama',
+            emoji: m.emoji || '🍲',
             price: Number(m.price) || 0,
             hpp: Number(m.hpp) || 0,
             stock: Number(m.stock ?? 30),
             status: m.status || 'Tersedia',
             description: m.desc || '',
             updated_by: m.updatedBy || 'Sistem',
-            updated_at: m.updatedAt || ''
+            updated_at: m.updatedAt || new Date().toISOString()
           });
         }
         const menuPk = schemaMap.menu_items.has('menu_id') ? 'menu_id' : 'id';
         if (activeMenuIds.length > 0) {
           await db.query(`DELETE FROM menu_items WHERE NOT (${menuPk} = ANY($1::text[]))`, [activeMenuIds]);
+        } else {
+          await db.query(`DELETE FROM menu_items`);
         }
         syncedCounts.menu_items = activeMenuIds.length;
       }
 
       // 5. menu_audit_logs
       if (schemaMap.menu_audit_logs && Array.isArray(menuAuditLogs)) {
-        await db.query(`DELETE FROM menu_audit_logs`);
-        for (const log of menuAuditLogs) {
-          const cols = [];
-          const vals = [];
-          const addCol = (colName, val) => {
-            if (schemaMap.menu_audit_logs.has(colName)) {
-              cols.push(colName);
-              vals.push(val);
+        await db.query('SAVEPOINT sp_menu_audit_logs');
+        try {
+          await db.query(`DELETE FROM menu_audit_logs`);
+          for (let idx = 0; idx < menuAuditLogs.length; idx++) {
+            const log = menuAuditLogs[idx];
+            const timeVal = log.time || new Date().toISOString();
+            const candidateLog = fillMissingNotNullColumns('menu_audit_logs', {
+              log_time: timeVal,
+              logged_at: timeVal,
+              created_at: timeVal,
+              actor: log.actor || 'Sistem',
+              user_name: log.actor || 'Sistem',
+              action: log.action || 'UPDATE',
+              target: log.target || '-',
+              detail: log.detail || '',
+              description: log.detail || ''
+            }, schemaMap.menu_audit_logs, idx + 1);
+
+            const cols = Object.keys(candidateLog).filter(
+              k => schemaMap.menu_audit_logs.has(k) && candidateLog[k] !== undefined
+            );
+            if (cols.length > 0) {
+              const vals = cols.map(c => coerceColumnValue('menu_audit_logs', c, candidateLog[c], schemaMap.menu_audit_logs));
+              const ph = vals.map((_, i) => `$${i + 1}`).join(', ');
+              await db.query(`INSERT INTO menu_audit_logs (${cols.join(', ')}) VALUES (${ph})`, vals);
             }
-          };
-          addCol('logged_at', log.time || '');
-          addCol('created_at', log.time || '');
-          addCol('actor', log.actor || '');
-          addCol('action', log.action || '');
-          addCol('target', log.target || '');
-          addCol('detail', log.detail || '');
-          if (cols.length > 0) {
-            const ph = vals.map((_, i) => `$${i + 1}`).join(', ');
-            await db.query(`INSERT INTO menu_audit_logs (${cols.join(', ')}) VALUES (${ph})`, vals);
           }
+          await db.query('RELEASE SAVEPOINT sp_menu_audit_logs');
+          syncedCounts.menu_audit_logs = menuAuditLogs.length;
+        } catch (_) {
+          await db.query('ROLLBACK TO SAVEPOINT sp_menu_audit_logs');
         }
-        syncedCounts.menu_audit_logs = menuAuditLogs.length;
       }
 
       // 6. price_history_logs
       if (schemaMap.price_history_logs && Array.isArray(priceHistoryLogs)) {
-        for (const p of priceHistoryLogs) {
-          await upsertDynamicRow(db, 'price_history_logs', schemaMap.price_history_logs, ['price_log_id', 'id'], {
-            price_log_id: p.id,
-            id: p.id,
-            logged_at: p.date || '',
-            menu_id: p.menuId || '',
-            menu_name: p.menuName || '',
-            change_type: p.changeType || 'UPDATE',
-            old_price: Number(p.oldPrice) || 0,
-            new_price: Number(p.newPrice) || 0,
-            old_hpp: Number(p.oldHpp) || 0,
-            new_hpp: Number(p.newHpp) || 0,
-            actor: p.actor || '',
-            reason: p.reason || ''
-          });
+        await db.query('SAVEPOINT sp_price_history_logs');
+        try {
+          for (const p of priceHistoryLogs) {
+            const dateVal = p.date || new Date().toISOString();
+            await upsertDynamicRow(db, 'price_history_logs', schemaMap.price_history_logs, ['price_log_id', 'log_id', 'id'], {
+              price_log_id: p.id,
+              log_id: p.id,
+              id: p.id,
+              logged_at: dateVal,
+              log_time: dateVal,
+              changed_at: dateVal,
+              created_at: dateVal,
+              menu_id: p.menuId || '',
+              menu_name: p.menuName || '',
+              change_type: p.changeType || 'UPDATE',
+              old_price: Number(p.oldPrice) || 0,
+              new_price: Number(p.newPrice) || 0,
+              old_hpp: Number(p.oldHpp) || 0,
+              new_hpp: Number(p.newHpp) || 0,
+              actor: p.actor || 'Sistem',
+              changed_by: p.actor || 'Sistem',
+              reason: p.reason || ''
+            });
+          }
+          await db.query('RELEASE SAVEPOINT sp_price_history_logs');
+          syncedCounts.price_history_logs = priceHistoryLogs.length;
+        } catch (_) {
+          await db.query('ROLLBACK TO SAVEPOINT sp_price_history_logs');
         }
-        syncedCounts.price_history_logs = priceHistoryLogs.length;
       }
 
       // 7. job_positions
@@ -871,21 +1030,30 @@ export default async function handler(req, res) {
             const fkCol = ['entry_id', 'journal_id'].find(c => jlCols.has(c));
             if (fkCol) {
               await db.query(`DELETE FROM journal_lines WHERE ${fkCol} = $1`, [j.id]);
-              for (const line of (j.lines || [])) {
+              const linesArr = j.lines || [];
+              for (let lIdx = 0; lIdx < linesArr.length; lIdx++) {
+                const line = linesArr[lIdx];
                 const parts = String(line.account || '').split(' ');
                 const accCode = parts[0] || '';
                 const accName = parts.slice(1).join(' ') || line.account;
 
-                const cols = [fkCol];
-                const vals = [j.id];
-                if (jlCols.has('account_code')) { cols.push('account_code'); vals.push(accCode); }
-                if (jlCols.has('account_name')) { cols.push('account_name'); vals.push(accName); }
-                if (jlCols.has('account')) { cols.push('account'); vals.push(line.account); }
-                if (jlCols.has('debit')) { cols.push('debit'); vals.push(Number(line.debit) || 0); }
-                if (jlCols.has('credit')) { cols.push('credit'); vals.push(Number(line.credit) || 0); }
+                const candidateLine = fillMissingNotNullColumns('journal_lines', {
+                  [fkCol]: j.id,
+                  account_code: accCode,
+                  account_name: accName,
+                  account: line.account,
+                  debit: Number(line.debit) || 0,
+                  credit: Number(line.credit) || 0
+                }, jlCols, lIdx + 1);
 
-                const ph = vals.map((_, i) => `$${i + 1}`).join(', ');
-                await db.query(`INSERT INTO journal_lines (${cols.join(', ')}) VALUES (${ph})`, vals);
+                const cols = Object.keys(candidateLine).filter(
+                  k => jlCols.has(k) && k !== 'line_id' && candidateLine[k] !== undefined
+                );
+                if (cols.length > 0) {
+                  const vals = cols.map(c => coerceColumnValue('journal_lines', c, candidateLine[c], jlCols));
+                  const ph = vals.map((_, i) => `$${i + 1}`).join(', ');
+                  await db.query(`INSERT INTO journal_lines (${cols.join(', ')}) VALUES (${ph})`, vals);
+                }
               }
             }
           }
