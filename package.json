@@ -1,8 +1,12 @@
 {
-  "name": "sia-depot-moro-kerso",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "pg": "^8.11.3"
-  }
+"name": "sia-depot-moro-kerso",
+"version": "1.0.0",
+"private": true,
+"type": "module",
+"scripts": {
+"dev": "vercel dev"
+},
+"dependencies": {
+"pg": "^8.13.1"
+}
 }
