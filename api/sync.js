@@ -34,7 +34,38 @@ const DEFAULT_COA = [
   { code: '504', name: 'Beban Penyusutan Peralatan', normal: 'Debit', category: 'Beban' }
 ];
 
-// Helper Upsert Dinamis: menyesuaikan kolom yang tersedia di Neon tanpa error constraint
+// Konversi nilai otomatis sesuai tipe data kolom di PostgreSQL (mencegah error smallint/integer)
+function coerceColumnValue(tableName, colName, rawVal, colsSet) {
+  if (rawVal === undefined) return undefined;
+  const dataType = colsSet?._types?.[tableName]?.[colName] || '';
+
+  if (dataType === 'smallint' || dataType === 'integer' || dataType === 'bigint') {
+    if (rawVal === null) return null;
+    if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+      const intVal = Math.trunc(rawVal);
+      return dataType === 'smallint' && Math.abs(intVal) > 32767 ? ((Math.abs(intVal) % 30000) || 1) : intVal;
+    }
+    const strVal = String(rawVal).trim();
+    if (!strVal || strVal.toUpperCase() === 'DEFAULT') return 1;
+    const digitsOnly = strVal.replace(/\D/g, '');
+    const parsed = digitsOnly ? parseInt(digitsOnly, 10) : 1;
+    if (!Number.isFinite(parsed) || parsed <= 0) return 1;
+    return dataType === 'smallint' && parsed > 32767 ? ((parsed % 30000) || 1) : parsed;
+  }
+
+  if (dataType === 'numeric' || dataType === 'decimal' || dataType === 'real' || dataType === 'double precision') {
+    if (rawVal === null) return null;
+    return Number(rawVal) || 0;
+  }
+
+  if (dataType === 'boolean') {
+    return Boolean(rawVal);
+  }
+
+  return rawVal;
+}
+
+// Helper Upsert Dinamis: menyesuaikan kolom & tipe data di Neon tanpa error constraint
 async function upsertDynamicRow(db, tableName, colsSet, pkCandidates, candidateData) {
   if (!colsSet || colsSet.size === 0) return;
   const pkCol = pkCandidates.find(c => colsSet.has(c) && candidateData[c] !== undefined && candidateData[c] !== null);
@@ -45,12 +76,17 @@ async function upsertDynamicRow(db, tableName, colsSet, pkCandidates, candidateD
   );
   if (validCols.length === 0) return;
 
-  const pkVal = candidateData[pkCol];
+  const coercedData = {};
+  for (const col of validCols) {
+    coercedData[col] = coerceColumnValue(tableName, col, candidateData[col], colsSet);
+  }
+
+  const pkVal = coercedData[pkCol];
   const updateCols = validCols.filter(c => c !== pkCol);
 
   if (updateCols.length > 0) {
     const setClause = updateCols.map((c, idx) => `${c} = $${idx + 2}`).join(', ');
-    const updateVals = [pkVal, ...updateCols.map(c => candidateData[c])];
+    const updateVals = [pkVal, ...updateCols.map(c => coercedData[c])];
     const updRes = await db.query(
       `UPDATE ${tableName} SET ${setClause} WHERE ${pkCol} = $1`,
       updateVals
@@ -62,7 +98,7 @@ async function upsertDynamicRow(db, tableName, colsSet, pkCandidates, candidateD
   }
 
   const placeholders = validCols.map((_, idx) => `$${idx + 1}`).join(', ');
-  const insertVals = validCols.map(c => candidateData[c]);
+  const insertVals = validCols.map(c => coercedData[c]);
   await db.query(
     `INSERT INTO ${tableName} (${validCols.join(', ')}) VALUES (${placeholders})`,
     insertVals
@@ -420,16 +456,22 @@ export default async function handler(req, res) {
     // Otomatis buat seluruh 16 tabel jika belum ada
     await ensureAllNeonTables(db);
 
-    // Ambil daftar kolom seluruh tabel di schema public
+    // Ambil daftar kolom dan tipe data seluruh tabel di schema public
     const colsRes = await db.query(`
-      SELECT table_name, column_name
+      SELECT table_name, column_name, data_type
       FROM information_schema.columns
       WHERE table_schema = 'public'
     `);
     const schemaMap = {};
+    const typesMap = {};
     colsRes.rows.forEach(r => {
-      if (!schemaMap[r.table_name]) schemaMap[r.table_name] = new Set();
+      if (!schemaMap[r.table_name]) {
+        schemaMap[r.table_name] = new Set();
+        schemaMap[r.table_name]._types = typesMap;
+      }
       schemaMap[r.table_name].add(r.column_name);
+      if (!typesMap[r.table_name]) typesMap[r.table_name] = {};
+      typesMap[r.table_name][r.column_name] = r.data_type;
     });
 
     if (req.method === 'GET') {
@@ -518,20 +560,26 @@ export default async function handler(req, res) {
         syncedCounts.app_settings = settingsList.length;
       }
 
-      // 3b. payroll_policy (jika tabel tersedia di Neon)
+      // 3b. payroll_policy (menggunakan SAVEPOINT & konversi tipe data smallint/integer otomatis)
       if (schemaMap.payroll_policy) {
-        await upsertDynamicRow(db, 'payroll_policy', schemaMap.payroll_policy, ['policy_id', 'period_id', 'id'], {
-          policy_id: 'DEFAULT',
-          period_id: '2026-11',
-          id: 'DEFAULT',
-          overtime_rate_per_hour: Number(payrollPolicy.overtimeRatePerHour) || 20000,
-          overtime_rate: Number(payrollPolicy.overtimeRatePerHour) || 20000,
-          leave_deduction_per_day: Number(payrollPolicy.leaveDeductionPerDay) || 50000,
-          leave_deduction: Number(payrollPolicy.leaveDeductionPerDay) || 50000,
-          absent_deduction_per_day: Number(payrollPolicy.absentDeductionPerDay) || 100000,
-          absent_deduction: Number(payrollPolicy.absentDeductionPerDay) || 100000
-        });
-        syncedCounts.payroll_policy = 1;
+        await db.query('SAVEPOINT sp_payroll_policy');
+        try {
+          await upsertDynamicRow(db, 'payroll_policy', schemaMap.payroll_policy, ['policy_id', 'id', 'period_id'], {
+            policy_id: 1,
+            id: 1,
+            period_id: '2026-11',
+            overtime_rate_per_hour: Number(payrollPolicy.overtimeRatePerHour) || 20000,
+            overtime_rate: Number(payrollPolicy.overtimeRatePerHour) || 20000,
+            leave_deduction_per_day: Number(payrollPolicy.leaveDeductionPerDay) || 50000,
+            leave_deduction: Number(payrollPolicy.leaveDeductionPerDay) || 50000,
+            absent_deduction_per_day: Number(payrollPolicy.absentDeductionPerDay) || 100000,
+            absent_deduction: Number(payrollPolicy.absentDeductionPerDay) || 100000
+          });
+          await db.query('RELEASE SAVEPOINT sp_payroll_policy');
+          syncedCounts.payroll_policy = 1;
+        } catch (_) {
+          await db.query('ROLLBACK TO SAVEPOINT sp_payroll_policy');
+        }
       }
 
       // 4. menu_items
