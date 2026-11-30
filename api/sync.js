@@ -5,8 +5,11 @@ const { Pool } = pg;
 let pool;
 function getPool() {
   if (!pool) {
+    const cleanConnStr = String(process.env.DATABASE_URL || '')
+      .trim()
+      .replace(/^["']|["']$/g, '');
     pool = new Pool({
-      connectionString: process.env.DATABASE_URL,
+      connectionString: cleanConnStr,
       ssl: { rejectUnauthorized: false },
       max: 5,
       idleTimeoutMillis: 10000,
@@ -346,12 +349,23 @@ async function ensureAllNeonTables(db) {
 
 // Rekonstruksi & gabungkan data tabel relasional Neon ke objek state agar edit langsung di SQL ikut tersinkron otomatis
 async function buildReconciledStateFromNeon(db, schemaMap) {
-  const stateRes = await db.query(`SELECT payload, updated_at FROM sia_app_state WHERE id = 'main' LIMIT 1`);
+  const safeSelect = async (sql, params = []) => {
+    try {
+      return await db.query(sql, params);
+    } catch (_) {
+      return { rows: [] };
+    }
+  };
+
+  const stateRes = await safeSelect(`SELECT payload, updated_at FROM sia_app_state WHERE id = 'main' LIMIT 1`);
   const baseState = stateRes.rows[0]?.payload || null;
   const updatedAt = stateRes.rows[0]?.updated_at || null;
 
+  const menuPk = schemaMap.menu_items
+    ? ['menu_id', 'id'].find(c => schemaMap.menu_items.has(c))
+    : null;
   const menuRes = schemaMap.menu_items
-    ? await db.query(`SELECT * FROM menu_items ORDER BY menu_id ASC`)
+    ? await safeSelect(`SELECT * FROM menu_items${menuPk ? ` ORDER BY ${menuPk} ASC` : ''}`)
     : { rows: [] };
   const mappedMenus = menuRes.rows.map(m => ({
     id: m.menu_id || m.id,
@@ -375,15 +389,18 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Sinkronkan accounting_periods
   if (schemaMap.accounting_periods) {
-    const perRes = await db.query(`SELECT * FROM accounting_periods WHERE period_id = '2026-11' LIMIT 1`);
-    if (perRes.rows.length > 0 && perRes.rows[0].is_closed !== undefined) {
-      mergedState.isClosed = Boolean(perRes.rows[0].is_closed);
+    const perPk = ['period_id', 'id'].find(c => schemaMap.accounting_periods.has(c));
+    if (perPk) {
+      const perRes = await safeSelect(`SELECT * FROM accounting_periods WHERE ${perPk}::text = '2026-11' LIMIT 1`);
+      if (perRes.rows.length > 0 && perRes.rows[0].is_closed !== undefined) {
+        mergedState.isClosed = Boolean(perRes.rows[0].is_closed);
+      }
     }
   }
 
   // Sinkronkan app_settings
   if (schemaMap.app_settings) {
-    const setRes = await db.query(`SELECT * FROM app_settings`);
+    const setRes = await safeSelect(`SELECT * FROM app_settings`);
     if (setRes.rows.length > 0) {
       const pol = { ...(mergedState.payrollPolicy || { overtimeRatePerHour: 20000, leaveDeductionPerDay: 50000, absentDeductionPerDay: 100000 }) };
       setRes.rows.forEach(s => {
@@ -406,7 +423,8 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Sinkronkan price_history_logs
   if (schemaMap.price_history_logs) {
-    const prcRes = await db.query(`SELECT * FROM price_history_logs ORDER BY price_log_id DESC`);
+    const prcPk = ['price_log_id', 'log_id', 'id'].find(c => schemaMap.price_history_logs.has(c));
+    const prcRes = await safeSelect(`SELECT * FROM price_history_logs${prcPk ? ` ORDER BY ${prcPk} DESC` : ''}`);
     if (prcRes.rows.length > 0) {
       mergedState.priceHistoryLogs = prcRes.rows.map(p => ({
         id: p.price_log_id || p.log_id || p.id,
@@ -426,7 +444,8 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Sinkronkan job_positions jika ada di tabel relasional
   if (schemaMap.job_positions) {
-    const posRes = await db.query(`SELECT * FROM job_positions ORDER BY position_id ASC`);
+    const posPk = ['position_id', 'id'].find(c => schemaMap.job_positions.has(c));
+    const posRes = await safeSelect(`SELECT * FROM job_positions${posPk ? ` ORDER BY ${posPk} ASC` : ''}`);
     if (posRes.rows.length > 0) {
       mergedState.jobPositions = posRes.rows.map(p => ({
         id: p.position_id || p.id,
@@ -441,12 +460,18 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Sinkronkan employees + attendance_monthly jika ada di tabel relasional
   if (schemaMap.employees) {
-    const empRes = await db.query(`SELECT * FROM employees ORDER BY employee_id ASC`);
+    const empPk = ['employee_id', 'emp_id', 'id'].find(c => schemaMap.employees.has(c));
+    const empRes = await safeSelect(`SELECT * FROM employees${empPk ? ` ORDER BY ${empPk} ASC` : ''}`);
     if (empRes.rows.length > 0) {
       const attMap = {};
       if (schemaMap.attendance_monthly) {
-        const attRes = await db.query(`SELECT * FROM attendance_monthly WHERE period_id = '2026-11'`);
-        attRes.rows.forEach(a => { attMap[a.employee_id] = a; });
+        const hasPeriodCol = schemaMap.attendance_monthly.has('period_id');
+        const attRes = await safeSelect(
+          `SELECT * FROM attendance_monthly${hasPeriodCol ? ` WHERE period_id::text = '2026-11'` : ''}`
+        );
+        attRes.rows.forEach(a => {
+          if (a.employee_id) attMap[a.employee_id] = a;
+        });
       }
       mergedState.employees = empRes.rows.map(e => {
         const eid = e.employee_id || e.emp_id || e.id;
@@ -476,7 +501,7 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Sinkronkan customers (limit piutang)
   if (schemaMap.customers) {
-    const custRes = await db.query(`SELECT * FROM customers`);
+    const custRes = await safeSelect(`SELECT * FROM customers`);
     if (custRes.rows.length > 0) {
       const limits = { ...(mergedState.customerCreditLimits || {}) };
       custRes.rows.forEach(c => {
@@ -489,7 +514,8 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Sinkronkan sales_invoices
   if (schemaMap.sales_invoices) {
-    const invRes = await db.query(`SELECT * FROM sales_invoices ORDER BY invoice_id ASC`);
+    const invPk = ['invoice_id', 'id'].find(c => schemaMap.sales_invoices.has(c));
+    const invRes = await safeSelect(`SELECT * FROM sales_invoices${invPk ? ` ORDER BY ${invPk} ASC` : ''}`);
     if (invRes.rows.length > 0) {
       mergedState.salesInvoices = invRes.rows.map(inv => ({
         id: inv.invoice_id || inv.id,
@@ -509,7 +535,8 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Sinkronkan cash_receipts
   if (schemaMap.cash_receipts) {
-    const bkmRes = await db.query(`SELECT * FROM cash_receipts ORDER BY receipt_id ASC`);
+    const bkmPk = ['receipt_id', 'bkm_id', 'id'].find(c => schemaMap.cash_receipts.has(c));
+    const bkmRes = await safeSelect(`SELECT * FROM cash_receipts${bkmPk ? ` ORDER BY ${bkmPk} ASC` : ''}`);
     if (bkmRes.rows.length > 0) {
       mergedState.cashReceipts = bkmRes.rows.map(r => ({
         id: r.receipt_id || r.bkm_id || r.id,
@@ -527,8 +554,17 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Sinkronkan journal_entries & journal_lines
   if (schemaMap.journal_entries && schemaMap.journal_lines) {
-    const jeRes = await db.query(`SELECT * FROM journal_entries ORDER BY entry_date ASC, entry_id ASC`);
-    const jlRes = await db.query(`SELECT * FROM journal_lines ORDER BY line_id ASC`);
+    const jeDateCol = ['entry_date', 'journal_date', 'date'].find(c => schemaMap.journal_entries.has(c));
+    const jePkCol = ['entry_id', 'journal_id', 'id'].find(c => schemaMap.journal_entries.has(c));
+    const jlOrderCol = ['line_id', 'id'].find(c => schemaMap.journal_lines.has(c));
+    const jeOrderParts = [jeDateCol, jePkCol].filter(Boolean).map(c => `${c} ASC`);
+
+    const jeRes = await safeSelect(
+      `SELECT * FROM journal_entries${jeOrderParts.length > 0 ? ` ORDER BY ${jeOrderParts.join(', ')}` : ''}`
+    );
+    const jlRes = await safeSelect(
+      `SELECT * FROM journal_lines${jlOrderCol ? ` ORDER BY ${jlOrderCol} ASC` : ''}`
+    );
     if (jeRes.rows.length > 0) {
       const linesByEntry = {};
       jlRes.rows.forEach(l => {
@@ -557,12 +593,10 @@ async function buildReconciledStateFromNeon(db, schemaMap) {
 
   // Jaga agar snapshot JSONB sia_app_state tetap konsisten jika ada edit langsung lewat SQL Editor
   if (baseState && JSON.stringify(baseState) !== JSON.stringify(mergedState)) {
-    try {
-      await db.query(
-        `UPDATE sia_app_state SET payload = $1::jsonb, updated_at = NOW() WHERE id = 'main'`,
-        [JSON.stringify(mergedState)]
-      );
-    } catch (_) {}
+    await safeSelect(
+      `UPDATE sia_app_state SET payload = $1::jsonb, updated_at = NOW() WHERE id = 'main'`,
+      [JSON.stringify(mergedState)]
+    );
   }
 
   return { state: mergedState, updatedAt, menuItems: mappedMenus };
